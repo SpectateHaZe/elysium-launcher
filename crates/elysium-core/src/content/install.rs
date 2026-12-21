@@ -6,7 +6,7 @@
 //! 2. otherwise a manual download: the player downloads it in the browser and the
 //!    launcher picks it up from their Downloads folder, checking the hash.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -119,8 +119,101 @@ pub struct InstalledContent {
     pub entry: ContentEntry,
     pub enabled: bool,
     pub size: u64,
+    /// When the file was put here, as Unix seconds.
+    #[serde(default)]
+    pub added: u64,
     /// Picture read from the file itself, for content without one from Modrinth or CurseForge.
     pub local_icon: Option<PathBuf>,
+}
+
+/// Projects found from pasted links.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LinkedProjects {
+    pub hits: Vec<super::ProjectHit>,
+    pub not_found: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Link {
+    source: Source,
+    kind: ContentKind,
+    /// Slug or id.
+    name: String,
+}
+
+fn parse_links(text: &str) -> Vec<Link> {
+    let mut seen = HashSet::new();
+    let words = text.split(|c: char| c.is_whitespace() || "<>()[]\"',".contains(c));
+    words
+        .filter_map(|w| {
+            let w = w.trim();
+            let full = if w.contains("://") {
+                w.to_owned()
+            } else {
+                format!("https://{w}")
+            };
+            let url = url::Url::parse(&full).ok()?;
+            let host = url.host_str()?.trim_start_matches("www.").to_owned();
+            let segs: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
+            let link = |source, kind, name: &str| Link {
+                source,
+                kind,
+                name: name.to_owned(),
+            };
+            match (host.as_str(), segs.as_slice()) {
+                ("modrinth.com", [kind, name, ..]) => {
+                    let kind = match *kind {
+                        "mod" | "plugin" | "project" => ContentKind::Mod,
+                        "modpack" => ContentKind::Modpack,
+                        "resourcepack" => ContentKind::ResourcePack,
+                        "shader" => ContentKind::Shader,
+                        "datapack" => ContentKind::DataPack,
+                        _ => return None,
+                    };
+                    Some(link(Source::Modrinth, kind, name))
+                }
+                ("curseforge.com", ["projects", id, ..]) => {
+                    Some(link(Source::CurseForge, ContentKind::Mod, id))
+                }
+                ("curseforge.com", ["minecraft", section, name, ..]) => {
+                    let kind = [
+                        ContentKind::Mod,
+                        ContentKind::Modpack,
+                        ContentKind::ResourcePack,
+                        ContentKind::Shader,
+                        ContentKind::DataPack,
+                    ]
+                    .into_iter()
+                    .find(|k| curseforge::site_segment(*k) == *section)?;
+                    Some(link(Source::CurseForge, kind, name))
+                }
+                _ => None,
+            }
+        })
+        .filter(|l| seen.insert(l.clone()))
+        .collect()
+}
+
+/// A file in the instance and the projects it stands for on Modrinth and CurseForge.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstalledProject {
+    pub file: String,
+    pub kind: ContentKind,
+    pub modrinth: Option<String>,
+    pub curseforge: Option<String>,
+    /// Title without spacing, case or loader tags, for the site that isn't known.
+    pub title: String,
+    pub version_id: Option<String>,
+    pub sha1: Option<String>,
+}
+
+impl InstalledProject {
+    fn id(&self, source: Source) -> Option<&str> {
+        match source {
+            Source::Modrinth => self.modrinth.as_deref(),
+            Source::CurseForge => self.curseforge.as_deref(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -195,6 +288,34 @@ impl ContentService {
                 })
             }
         }
+    }
+
+    /// Projects behind Modrinth and CurseForge links found in `text`, in order.
+    pub async fn resolve_links(&self, text: &str) -> LinkedProjects {
+        use futures::StreamExt;
+        let mut out = LinkedProjects::default();
+        let links = parse_links(text);
+        let mut found = futures::stream::iter(links.into_iter().take(60).map(|l| async move {
+            let hit = match l.source {
+                Source::Modrinth => self.modrinth.project(&l.name).await.ok().map(|d| d.hit),
+                Source::CurseForge => match &self.curseforge {
+                    Some(cf) if l.name.bytes().all(|b| b.is_ascii_digit()) => {
+                        cf.project(&l.name).await.ok().map(|d| d.hit)
+                    }
+                    Some(cf) => cf.by_slug(l.kind, &l.name).await.ok().flatten(),
+                    None => None,
+                },
+            };
+            (l.name, hit)
+        }))
+        .buffered(6);
+        while let Some((name, hit)) = found.next().await {
+            match hit {
+                Some(h) => out.hits.push(h),
+                None => out.not_found.push(name),
+            }
+        }
+        out
     }
 
     pub async fn project(&self, source: Source, id: &str) -> Result<ProjectDetails> {
@@ -275,6 +396,8 @@ impl ContentService {
             k => k.folder().to_owned(),
         };
 
+        // Mods from the other site count too, or a dependency would be installed twice.
+        let have = self.installed_projects(instance).await.unwrap_or_default();
         let mut report = InstallReport::default();
         let mut queue: VecDeque<(String, Option<String>, bool)> =
             VecDeque::from([(project_id.to_owned(), version_id.map(str::to_owned), true)]);
@@ -286,6 +409,9 @@ impl ContentService {
                 continue;
             }
             // Dependencies already present on disk are left alone.
+            if !top && have.iter().any(|h| h.id(source) == Some(&pid)) {
+                continue;
+            }
             if !top {
                 let index = ContentIndex::load(instance)?;
                 if let Some(existing) = index.find_project(source, &pid) {
@@ -337,6 +463,9 @@ impl ContentService {
             let title = details
                 .as_ref()
                 .map_or_else(|| pid.clone(), |d| d.hit.title.clone());
+            if !top && have.iter().any(|h| same_title(h, source, &title)) {
+                continue;
+            }
             let file = version
                 .primary_file()
                 .ok_or_else(|| Error::Invalid(format!("{title} has no files")))?
@@ -403,6 +532,14 @@ impl ContentService {
                         let _guard = INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                         let mut index = ContentIndex::load(instance)?;
                         replace_previous(instance, &mut index, source, &pid, &rel)?;
+                        // The same project installed from the other site.
+                        for old in have
+                            .iter()
+                            .filter(|h| top && h.id(source) == Some(&pid) && h.file != rel)
+                        {
+                            remove_files(instance, &old.file)?;
+                            index.entries.retain(|e| e.file != old.file);
+                        }
                         if top
                             && let Some(old_rel) = replace_file
                             && old_rel != rel
@@ -424,9 +561,7 @@ impl ContentService {
                     report.installed.push(entry);
                 }
                 None => {
-                    let slug = details
-                        .as_ref()
-                        .map_or("", |d| d.hit.slug.as_str());
+                    let slug = details.as_ref().map_or("", |d| d.hit.slug.as_str());
                     let mod_id_num = pid.parse::<u64>().unwrap_or(0);
                     report.manual.push(ManualDownload {
                         title: title.clone(),
@@ -459,6 +594,73 @@ impl ContentService {
             let _ = merge_pending_manual(instance, &report.manual);
         }
         Ok(report)
+    }
+
+    /// What the instance has, recognised on both sites. A pack imported from CurseForge only
+    /// records CurseForge ids, so its files are also looked up on Modrinth by hash.
+    /// Works offline with what is already known.
+    pub async fn installed_projects(&self, instance: &Instance) -> Result<Vec<InstalledProject>> {
+        // Answers don't change for a given hash, so each is asked for once per run.
+        static KNOWN: Mutex<Option<HashMap<String, Option<String>>>> = Mutex::new(None);
+        let inst = instance.clone();
+        let items = tokio::task::spawn_blocking(move || list(&inst))
+            .await
+            .map_err(|e| Error::Invalid(format!("couldn't read the mods: {e}")))??;
+        let sha = |i: &InstalledContent| {
+            i.entry
+                .sha1
+                .as_ref()
+                .filter(|_| i.entry.source != Some(Source::Modrinth))
+                .map(|s| s.to_ascii_lowercase())
+        };
+        let mut unknown: Vec<String> = {
+            let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+            let known = known.get_or_insert_default();
+            items
+                .iter()
+                .filter_map(sha)
+                .filter(|s| !known.contains_key(s))
+                .collect()
+        };
+        unknown.sort();
+        unknown.dedup();
+        for chunk in unknown.chunks(500) {
+            match self.modrinth.versions_by_hash(chunk).await {
+                Ok(found) => {
+                    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+                    let known = known.get_or_insert_default();
+                    for s in chunk {
+                        known.insert(s.clone(), found.get(s).map(|v| v.project_id.clone()));
+                    }
+                }
+                Err(e) => tracing::warn!("couldn't match installed mods on Modrinth: {e}"),
+            }
+        }
+        let known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(items
+            .iter()
+            .map(|i| {
+                let own = |s| {
+                    (i.entry.source == Some(s))
+                        .then(|| i.entry.project_id.clone())
+                        .flatten()
+                };
+                InstalledProject {
+                    file: i.entry.file.clone(),
+                    kind: i.entry.kind,
+                    modrinth: own(Source::Modrinth).or_else(|| {
+                        known
+                            .as_ref()
+                            .and_then(|k| k.get(&sha(i)?).cloned())
+                            .flatten()
+                    }),
+                    curseforge: own(Source::CurseForge),
+                    title: title_key(&i.entry.title),
+                    version_id: i.entry.version_id.clone(),
+                    sha1: i.entry.sha1.clone(),
+                }
+            })
+            .collect())
     }
 
     /// The same file on Modrinth, by SHA-1, if it exists there.
@@ -734,6 +936,68 @@ fn sanitize_file_name(name: &str) -> Result<String> {
     Ok(name.to_owned())
 }
 
+/// A title reduced to what both sites agree on: "Boat Break Fix [Neo/Forge]" and
+/// "Boat Break Fix" are the same mod.
+pub fn title_key(title: &str) -> String {
+    let mut depth = 0usize;
+    let mut out = String::new();
+    for c in title.chars() {
+        match c {
+            '[' | '(' => depth += 1,
+            ']' | ')' => depth = depth.saturating_sub(1),
+            c if depth == 0 && c.is_alphanumeric() => out.extend(c.to_lowercase()),
+            _ => {}
+        }
+    }
+    if out.is_empty() {
+        normalize_title(title)
+    } else {
+        out
+    }
+}
+
+/// Whether `have` looks like the project called `title` on `source`. Only used when its id
+/// there isn't known; a known, different id means a different project.
+fn same_title(have: &InstalledProject, source: Source, title: &str) -> bool {
+    have.kind == ContentKind::Mod && have.id(source).is_none() && have.title == title_key(title)
+}
+
+fn remove_files(instance: &Instance, rel: &str) -> Result<()> {
+    for path in [
+        instance.game_dir().join(rel),
+        instance.game_dir().join(format!("{rel}{DISABLED}")),
+    ] {
+        if path.is_file() {
+            std::fs::remove_file(&path).at(&path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Makes room for a file arriving at `rel` from a co-op teammate: removes the other
+/// enabled/disabled copy, and older versions of the same project.
+pub fn clear_replaced(instance: &Instance, rel: &str, meta: Option<&ContentEntry>) -> Result<()> {
+    let base = checked_rel(rel.strip_suffix(DISABLED).unwrap_or(rel))?;
+    let twin = if rel.ends_with(DISABLED) {
+        base.to_owned()
+    } else {
+        format!("{base}{DISABLED}")
+    };
+    let twin = instance.game_dir().join(twin);
+    if twin.is_file() {
+        std::fs::remove_file(&twin).at(&twin)?;
+    }
+    if let Some(e) = meta
+        && let (Some(source), Some(pid)) = (e.source, e.project_id.as_deref())
+    {
+        let _guard = INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut index = ContentIndex::load(instance)?;
+        replace_previous(instance, &mut index, source, pid, base)?;
+        index.save(instance)?;
+    }
+    Ok(())
+}
+
 /// Removes the file of an older version of the same project.
 fn replace_previous(
     instance: &Instance,
@@ -833,6 +1097,12 @@ pub fn list(instance: &Instance) -> Result<Vec<InstalledContent>> {
                     icon_url: None,
                 }),
                 enabled,
+                added: meta
+                    .created()
+                    .or_else(|_| meta.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_secs()),
                 size: meta.len(),
             });
         }
@@ -873,6 +1143,100 @@ pub fn upsert_entry(instance: &Instance, entry: ContentEntry) -> Result<()> {
     let mut index = ContentIndex::load(instance)?;
     index.upsert(entry);
     index.save(instance)
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Removed {
+    /// Path it was at, with any `.disabled` suffix.
+    path: String,
+    entry: Option<ContentEntry>,
+}
+
+/// How many removed files can still be brought back.
+const KEEP_REMOVED: usize = 40;
+
+/// Takes a content file out of the instance but keeps it for [`restore_removed`].
+/// Returns the token to restore it with.
+pub fn remove_undoable(instance: &Instance, rel: &str) -> Result<String> {
+    let rel = checked_rel(rel)?;
+    let off = format!("{rel}{DISABLED}");
+    let path = [rel, off.as_str()]
+        .into_iter()
+        .find(|p| instance.game_dir().join(p).exists())
+        .ok_or_else(|| Error::Invalid(format!("{rel} is already gone")))?;
+    let entry = ContentIndex::load(instance)?
+        .entries
+        .into_iter()
+        .find(|e| e.file == rel);
+    let root = instance.dir.join("removed");
+    let token = format!(
+        "{}-{}",
+        chrono::Utc::now().format("%Y%m%d%H%M%S%3f"),
+        uuid::Uuid::new_v4().simple()
+    );
+    let dir = root.join(&token);
+    fsutil::write_json_atomic(
+        &dir.join("removed.json"),
+        &Removed {
+            path: path.to_owned(),
+            entry,
+        },
+    )?;
+    let from = instance.game_dir().join(path);
+    let to = dir.join("file");
+    // A linked instance can be on another drive, where only copying works.
+    let moved = std::fs::rename(&from, &to).or_else(|e| {
+        if from.is_dir() {
+            return Err(e);
+        }
+        std::fs::copy(&from, &to)?;
+        std::fs::remove_file(&from)
+    });
+    if let Err(e) = moved.at(&from) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(e);
+    }
+    remove(instance, rel)?;
+    let mut old: Vec<PathBuf> = std::fs::read_dir(&root)
+        .map(|r| r.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    old.sort();
+    for p in &old[..old.len().saturating_sub(KEEP_REMOVED)] {
+        let _ = std::fs::remove_dir_all(p);
+    }
+    Ok(token)
+}
+
+/// Puts back a file taken out by [`remove_undoable`]. Returns its path on disk (with any
+/// `.disabled` suffix) and what was known about it.
+pub fn restore_removed(instance: &Instance, token: &str) -> Result<(String, Option<ContentEntry>)> {
+    let gone = || Error::Invalid("that file can't be restored anymore".into());
+    if token.is_empty()
+        || !token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err(gone());
+    }
+    let dir = instance.dir.join("removed").join(token);
+    let r: Removed = fsutil::read_json(&dir.join("removed.json"))?.ok_or_else(gone)?;
+    let base = checked_rel(r.path.strip_suffix(DISABLED).unwrap_or(&r.path))?;
+    let to = instance.game_dir().join(&r.path);
+    if instance.game_dir().join(base).exists() || to.exists() {
+        return Err(Error::Invalid(format!("{base} is already there")));
+    }
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent).at(parent)?;
+    }
+    let from = dir.join("file");
+    std::fs::rename(&from, &to)
+        .or_else(|_| std::fs::copy(&from, &to).map(|_| ()))
+        .at(&to)?;
+    if let Some(e) = &r.entry {
+        upsert_entry(instance, e.clone())?;
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok((r.path, r.entry))
 }
 
 /// Deletes a content file and forgets it.
@@ -1263,10 +1627,18 @@ pub fn collect_manual_in(
                 }
                 Err(e) if is_transient_lock(&e) => {
                     // Browser or antivirus still finalizing the file; pick it up next tick.
-                    tracing::debug!("skipping temporarily locked download {}: {e}", src.display());
+                    tracing::debug!(
+                        "skipping temporarily locked download {}: {e}",
+                        src.display()
+                    );
                     remaining.push(item.clone());
                 }
-                Err(e) => return Err(Error::Io { path: src.clone(), source: e }),
+                Err(e) => {
+                    return Err(Error::Io {
+                        path: src.clone(),
+                        source: e,
+                    });
+                }
             }
         } else {
             remaining.push(item.clone());
@@ -1281,7 +1653,9 @@ pub fn collect_manual_in(
     {
         let found_set: HashSet<&str> = found_files.iter().map(String::as_str).collect();
         let before = stored.len();
-        stored.retain(|x| !found_set.contains(x.entry.file.as_str()) && !pending_file_exists(instance, x));
+        stored.retain(|x| {
+            !found_set.contains(x.entry.file.as_str()) && !pending_file_exists(instance, x)
+        });
         if stored.len() != before {
             let _ = write_pending_locked(instance, &stored);
         }
@@ -1298,6 +1672,64 @@ pub fn collect_manual_in(
 mod tests {
     use super::*;
     use crate::instance::InstanceManager;
+
+    #[test]
+    fn reads_pasted_links() {
+        let l = parse_links(
+            "https://modrinth.com/mod/create?x=1, www.curseforge.com/minecraft/mc-mods/jei/files \n\
+             <https://modrinth.com/mod/create> https://evil.com/mod/x just words",
+        );
+        let names: Vec<_> = l.iter().map(|l| (l.source, l.name.as_str())).collect();
+        assert_eq!(
+            names,
+            [(Source::Modrinth, "create"), (Source::CurseForge, "jei")]
+        );
+    }
+
+    #[test]
+    fn removed_mods_come_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let inst = crate::instance::InstanceManager::new(dir.path())
+            .create("P", "1.21.1")
+            .unwrap();
+        let mods = inst.game_dir().join("mods");
+        std::fs::create_dir_all(&mods).unwrap();
+        std::fs::write(mods.join("a.jar.disabled"), b"a").unwrap();
+        let token = remove_undoable(&inst, "mods/a.jar").unwrap();
+        assert!(list(&inst).unwrap().is_empty());
+        let (path, _) = restore_removed(&inst, &token).unwrap();
+        assert_eq!(path, "mods/a.jar.disabled");
+        assert_eq!(std::fs::read(mods.join("a.jar.disabled")).unwrap(), b"a");
+        assert!(restore_removed(&inst, &token).is_err());
+        assert!(restore_removed(&inst, "../x").is_err());
+    }
+
+    #[test]
+    fn recognises_a_mod_from_the_other_site() {
+        assert_eq!(
+            title_key("Boat Break Fix [Neo/Forge/Fabric]"),
+            title_key("BoatBreakFix")
+        );
+        assert_eq!(title_key("(JEI)"), "jei");
+        let from_cf = |modrinth: Option<&str>| InstalledProject {
+            file: "mods/create.jar".into(),
+            kind: ContentKind::Mod,
+            modrinth: modrinth.map(str::to_owned),
+            curseforge: Some("328085".into()),
+            title: title_key("Create"),
+            version_id: None,
+            sha1: None,
+        };
+        assert!(same_title(&from_cf(None), Source::Modrinth, "Create"));
+        assert!(!same_title(&from_cf(None), Source::Modrinth, "Create Deco"));
+        // Ids decide whenever they're known.
+        assert!(!same_title(
+            &from_cf(Some("LNytGWDc")),
+            Source::Modrinth,
+            "Create"
+        ));
+        assert!(!same_title(&from_cf(None), Source::CurseForge, "Create"));
+    }
 
     #[test]
     fn list_toggle_remove_and_manual_pickup() {
@@ -1350,7 +1782,11 @@ mod tests {
         };
         merge_pending_manual(&inst, std::slice::from_ref(&manual)).unwrap();
         assert_eq!(pending_manual_count(&inst), 1);
-        assert!(collect_manual(&inst, std::slice::from_ref(&manual), &downloads).unwrap().is_empty());
+        assert!(
+            collect_manual(&inst, std::slice::from_ref(&manual), &downloads)
+                .unwrap()
+                .is_empty()
+        );
 
         std::fs::write(downloads.join("jei (1).jar"), b"abc").unwrap();
         assert_eq!(
@@ -1383,7 +1819,13 @@ mod tests {
             "1.21.1",
         );
         assert_eq!(toks, ["1.0.5"]);
-        assert!(contains_version_token("insightchests-1.21.1-1.0.5", "1.0.5"));
-        assert!(!contains_version_token("insightchests-1.21.1-1.0.50", "1.0.5"));
+        assert!(contains_version_token(
+            "insightchests-1.21.1-1.0.5",
+            "1.0.5"
+        ));
+        assert!(!contains_version_token(
+            "insightchests-1.21.1-1.0.50",
+            "1.0.5"
+        ));
     }
 }

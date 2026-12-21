@@ -22,7 +22,8 @@ export type Route =
   | { name: "home" }
   | { name: "logs"; id: string }
   | { name: "content"; id: string }
-  | { name: "discover" }
+  /** `from`: the instance whose mods page opened it. */
+  | { name: "discover"; from?: string }
   | { name: "accounts" }
   | { name: "game" }
   | { name: "settings" };
@@ -30,6 +31,13 @@ export type Route =
 export type MenuItem =
   | { label: string; icon?: string; run: () => void; danger?: boolean; disabled?: boolean }
   | "separator";
+
+/** Mods about to be removed that others can't run without. */
+export interface RemoveRequest {
+  instanceId: string;
+  items: { file: string; title: string }[];
+  dependents: string[];
+}
 
 export interface Snack {
   id: number;
@@ -79,9 +87,11 @@ class AppState {
   manifest = $state<VersionManifest | null>(null);
   manifestError = $state<string | null>(null);
   snack = $state<Snack | null>(null);
-  dialog = $state<"new-instance" | "quit" | "msa" | "import" | "coop" | { coop: string } | { delete: string } | { duplicate: string } | null>(null);
+  dialog = $state<"new-instance" | "quit" | "msa" | "import" | "coop" | { coop: string } | { delete: string } | { duplicate: string } | { removeContent: RemoveRequest } | null>(null);
   paletteOpen = $state(false);
   sheetOpen = $state(false);
+  /** The open section of Settings, kept while moving around the app. */
+  settingsTab = $state<"appearance" | "play" | "java" | "services" | "storage">("appearance");
   /** Bumped whenever a live co-op change lands on a hosted instance. */
   coopEpoch = $state(0);
   lastCoopEvent = $state<CoopEvent | null>(null);

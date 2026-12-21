@@ -28,6 +28,7 @@
   let allowConfigs = $state(true);
   let customAddr = $state("");
   let busy = $state(false);
+  let hostError = $state<string | null>(null);
   let pendingSnap = $state<Snapshot | null>(null);
 
   // Guest state
@@ -45,6 +46,7 @@
   });
 
   async function loadHost(id: string) {
+    hostError = null;
     try {
       const [view, snap] = await Promise.all([api.coopHostStatus(id), api.snapshotPending(id)]);
       hostView = view;
@@ -53,7 +55,7 @@
       customAddr = view.custom_addr ?? "";
       pendingSnap = snap;
     } catch (e) {
-      app.toast(errorText(e));
+      hostError = errorText(e);
     }
   }
 
@@ -67,11 +69,12 @@
     }
   }
 
+  // Keyed on the id, so refreshing the library doesn't reset what's being typed here.
+  const instId = $derived(inst?.id ?? null);
   $effect(() => {
-    const cur = inst;
-    if (!cur) return;
-    if (cur.coop_guest) void loadGuest(cur.id);
-    else if (canHost) void loadHost(cur.id);
+    if (!instId) return;
+    if (isGuest) void loadGuest(instId);
+    else if (canHost) void loadHost(instId);
   });
 
   // Live refresh activity log while dialog is open.
@@ -93,7 +96,9 @@
         inst.id,
         { allow_mods: allowMods, allow_configs: allowConfigs },
         customAddr.trim() || null,
+        true,
       );
+      hostError = null;
       await app.refreshInstances();
       app.toast("Co-op building is live");
     } catch (e) {
@@ -104,6 +109,7 @@
   }
 
   async function togglePermission(nextMods: boolean, nextConfigs: boolean) {
+    const before: [boolean, boolean] = [allowMods, allowConfigs];
     allowMods = nextMods;
     allowConfigs = nextConfigs;
     if (!inst || !hostView?.active) return;
@@ -111,9 +117,10 @@
       hostView = await api.coopStart(
         inst.id,
         { allow_mods: nextMods, allow_configs: nextConfigs },
-        customAddr.trim() || null,
+        hostView.custom_addr,
       );
     } catch (e) {
+      [allowMods, allowConfigs] = before;
       app.toast(errorText(e));
     }
   }
@@ -265,7 +272,9 @@
       <p class="body-s muted">
         {isGuest
           ? `Connected workspace for ${inst?.name}`
-          : "Build a modpack together in real time. Teammates can add/remove mods and edit configs."}
+          : mode === "host" && canHost
+            ? `Friends change the mods and configs of ${inst?.name} with you, live.`
+            : "Work on a friend's modpack with them, live."}
       </p>
     </div>
     <button class="icon-btn state" aria-label="Close" onclick={() => (app.dialog = null)}>
@@ -274,9 +283,9 @@
   </header>
 
   {#if !isGuest && canHost}
-    <div class="segmented" role="group" aria-label="Co-op mode">
-      <button class="state" aria-pressed={mode === "host"} onclick={() => (mode = "host")}>Host {inst?.name}</button>
-      <button class="state" aria-pressed={mode === "join"} onclick={() => (mode = "join")}>Join with code</button>
+    <div class="segmented modes" role="group" aria-label="Co-op mode">
+      <button class="state" aria-pressed={mode === "host"} onclick={() => (mode = "host")}>Host</button>
+      <button class="state" aria-pressed={mode === "join"} onclick={() => (mode = "join")}>Join with a code</button>
     </div>
   {/if}
 
@@ -351,7 +360,10 @@
       </Row>
     </div>
 
-    {#if !hostView?.active}
+    {#if !hostView && !hostError}
+      <p class="body-s muted" role="status">{inst.coop_host ? "Getting your code…" : "Checking co-op…"}</p>
+    {:else if !hostView?.active}
+      {#if hostError}<p class="body-s" role="alert">{hostError}</p>{/if}
       <div class="start-bar">
         <p class="body-s muted">Elysium saves a restore point automatically before a teammate modifies files.</p>
         <button class="btn filled state" disabled={busy} onclick={startOrUpdateHost}>
@@ -458,6 +470,8 @@
   }
   header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
   header p { margin-top: 4px; }
+  .modes { display: flex; }
+  .modes button { flex: 1; justify-content: center; }
   .section { background: var(--bg); }
   .inline-form { display: flex; gap: 6px; align-items: center; }
   .mini-input {

@@ -179,7 +179,7 @@
   .block { padding: 14px 0 18px; border-top: 1px solid var(--separator); }
   .block .title-m { margin-bottom: 14px; }
 
-  .themes { display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 18px 14px; }
+  .themes { display: grid; grid-template-columns: repeat(auto-fill, minmax(86px, 1fr)); gap: 18px 14px; }
   .theme {
     appearance: none;
     border: 0;

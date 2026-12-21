@@ -75,7 +75,7 @@
   {#if error}
     <p class="body-m error" role="alert">{error}</p>
     {#if error.includes("client ID")}
-      <button class="btn tonal state" onclick={() => { close(); app.route = { name: "settings" }; }}>Open Settings</button>
+      <button class="btn tonal state" onclick={() => { close(); app.settingsTab = "services"; app.route = { name: "settings" }; }}>Open Settings</button>
     {/if}
   {:else if !code}
     <div class="waiting" role="status"><span class="spinner"></span><span class="body-m muted">Contacting Microsoft</span></div>

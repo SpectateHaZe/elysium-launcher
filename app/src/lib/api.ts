@@ -300,6 +300,7 @@ export interface SearchQuery {
   sort: SortOrder;
   offset: number;
   limit: number;
+  category?: string | null;
 }
 
 export interface ProjectHit {
@@ -363,10 +364,38 @@ export interface ContentEntry {
   icon_url: string | null;
 }
 
+/** An installed file and the projects it stands for on either site. */
+export interface InstalledProject {
+  file: string;
+  kind: ContentKind;
+  modrinth: string | null;
+  curseforge: string | null;
+  /** Normalized title, for the site whose id isn't known. */
+  title: string;
+  version_id: string | null;
+  sha1: string | null;
+}
+
+/** How a mod file relates to the others in the instance. */
+export interface ModLinks {
+  file: string;
+  needs: string[];
+  needed_by: string[];
+  missing: { id: string; disabled_file: string | null }[];
+  duplicates: string[];
+}
+
+export interface LinkedProjects {
+  hits: ProjectHit[];
+  not_found: string[];
+}
+
 export interface InstalledContent {
   entry: ContentEntry;
   enabled: boolean;
   size: number;
+  /** Unix seconds. */
+  added: number;
   local_icon: string | null;
 }
 
@@ -541,8 +570,8 @@ export const api = {
   syncJoin: (code: string) => invoke<number>("sync_join", { code }),
   syncNow: (id: string) => invoke<number>("sync_now", { id }),
   coopHostStatus: (id: string) => invoke<CoopHostView>("coop_host_status", { id }),
-  coopStart: (id: string, permissions: CoopPermissions, customAddr: string | null = null) =>
-    invoke<CoopHostView>("coop_start", { id, permissions, customAddr }),
+  coopStart: (id: string, permissions: CoopPermissions, customAddr: string | null = null, refresh = false) =>
+    invoke<CoopHostView>("coop_start", { id, permissions, customAddr, refresh }),
   coopRegenerate: (id: string) => invoke<CoopHostView>("coop_regenerate", { id }),
   coopStop: (id: string) => invoke<void>("coop_stop", { id }),
   coopJoin: (code: string, actor: string | null = null) => invoke<number>("coop_join", { code, actor }),
@@ -554,9 +583,14 @@ export const api = {
   configWrite: (id: string, path: string, content: string, baseSha1: string | null = null, force = false) =>
     invoke<ConfigSaveOutcome>("config_write", { id, path, content, baseSha1, force }),
   configDelete: (id: string, path: string) => invoke<void>("config_delete", { id, path }),
+  installedProjects: (id: string) => invoke<InstalledProject[]>("installed_projects", { id }),
   contentList: (id: string) => invoke<InstalledContent[]>("content_list", { id }),
   contentSetEnabled: (id: string, file: string, enabled: boolean) => invoke<void>("content_set_enabled", { id, file, enabled }),
-  contentRemove: (id: string, file: string) => invoke<void>("content_remove", { id, file }),
+  /** Returns a token for contentRestore. */
+  contentRemove: (id: string, file: string) => invoke<string>("content_remove", { id, file }),
+  contentRestore: (id: string, token: string) => invoke<void>("content_restore", { id, token }),
+  contentCheck: (id: string) => invoke<ModLinks[]>("content_check", { id }),
+  resolveLinks: (text: string) => invoke<LinkedProjects>("resolve_links", { text }),
   contentUpdates: (id: string) => invoke<ContentUpdate[]>("content_updates", { id }),
   worlds: (id: string) => invoke<string[]>("worlds", { id }),
   manualCheck: (id: string, items: ManualDownload[], extraDir: string | null = null) =>

@@ -45,6 +45,26 @@ pub fn site_segment(kind: ContentKind) -> &'static str {
     }
 }
 
+/// How CurseForge names the mod category Modrinth calls `name`.
+fn category_word(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "adventure" => "adventure",
+        "decoration" => "cosmetic",
+        "equipment" => "armor",
+        "food" => "food",
+        "library" => "library",
+        "magic" => "magic",
+        "mobs" => "mobs",
+        "optimization" => "performance",
+        "storage" => "storage",
+        "technology" => "technology",
+        "transportation" => "transport",
+        "utility" => "utility",
+        "worldgen" => "world gen",
+        _ => return None,
+    })
+}
+
 fn loader_type(loader: ModLoader) -> Option<u32> {
     match loader {
         ModLoader::Forge => Some(1),
@@ -279,6 +299,13 @@ impl CurseForge {
         {
             query.push(("modLoaderType", t.to_string()));
         }
+        if let Some(name) = &q.category {
+            let id = self
+                .category_id(name)
+                .await?
+                .ok_or_else(|| Error::Invalid("CurseForge doesn't have that category".into()))?;
+            query.push(("categoryId", id.to_string()));
+        }
         #[derive(Deserialize)]
         struct Page {
             data: Vec<CfMod>,
@@ -300,6 +327,61 @@ impl CurseForge {
                 .unwrap_or(0),
             hits: page.data.iter().map(CfMod::hit).collect(),
         })
+    }
+
+    /// CurseForge's number for one of Modrinth's mod categories.
+    async fn category_id(&self, name: &str) -> Result<Option<u64>> {
+        #[derive(Clone, Deserialize)]
+        struct Category {
+            id: u64,
+            name: String,
+            #[serde(default, rename = "parentCategoryId")]
+            parent: Option<u64>,
+        }
+        static LIST: tokio::sync::OnceCell<Vec<Category>> = tokio::sync::OnceCell::const_new();
+        let Some(word) = category_word(name) else {
+            return Ok(None);
+        };
+        let class = u64::from(class_id(ContentKind::Mod));
+        let list = LIST
+            .get_or_try_init(|| async {
+                let d: Data<Vec<Category>> = self
+                    .send(
+                        self.http
+                            .client()
+                            .get(format!("{}/v1/categories", self.base))
+                            .query(&[
+                                ("gameId", MINECRAFT.to_string()),
+                                ("classId", class.to_string()),
+                            ]),
+                    )
+                    .await?;
+                Ok::<_, Error>(d.data)
+            })
+            .await?;
+        // Main categories win over ones nested in them ("Ores and Resources" and the like).
+        Ok(list
+            .iter()
+            .filter(|c| c.name.to_lowercase().contains(word))
+            .min_by_key(|c| c.parent.is_some_and(|p| p != class))
+            .map(|c| c.id))
+    }
+
+    /// The project behind a curseforge.com link.
+    pub async fn by_slug(&self, kind: ContentKind, slug: &str) -> Result<Option<ProjectHit>> {
+        let found: Data<Vec<CfMod>> = self
+            .send(
+                self.http
+                    .client()
+                    .get(format!("{}/v1/mods/search", self.base))
+                    .query(&[
+                        ("gameId", MINECRAFT.to_string()),
+                        ("classId", class_id(kind).to_string()),
+                        ("slug", slug.to_owned()),
+                    ]),
+            )
+            .await?;
+        Ok(found.data.iter().find(|m| m.slug == slug).map(CfMod::hit))
     }
 
     pub async fn get_mod(&self, id: &str) -> Result<CfMod> {

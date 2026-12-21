@@ -70,7 +70,7 @@
 </script>
 
 <div class="scroll"><div class="page">
-  <h1 class="headline big">Accounts</h1>
+  <h1 class="page-title">Accounts</h1>
   <p class="body-l muted intro">
     Signing in here is optional. {app.activeAccount ? "" : "Right now games open in the Minecraft Launcher, which signs you in. "}Offline accounts work in singleplayer and on servers that allow them.
   </p>
@@ -161,11 +161,10 @@
 
 <style>
   .scroll { height: 100%; overflow-y: auto; }
-  .page { padding: 56px 36px 72px 24px; max-width: 1280px; }
+  .page { padding: 32px 36px 72px 24px; max-width: 1200px; }
   .skin-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-  .big { font-size: 56px; }
-  .intro { margin: 10px 0 36px; max-width: 54ch; }
-  .totals { margin: 0 0 40px; padding: 18px 22px; display: flex; flex-wrap: wrap; gap: 16px 44px; }
+  .intro { margin: 4px 0 24px; max-width: 72ch; }
+  .totals { margin: 0 0 32px; padding: 18px 22px; display: flex; flex-wrap: wrap; gap: 16px 44px; }
   .totals div { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
   .totals .fav { flex: 1; }
   .totals dt { font-size: 13px; line-height: 18px; color: var(--label-2); }

@@ -1,5 +1,6 @@
 //! Mods, modpacks, resource packs, shaders and data packs from Modrinth and CurseForge.
 
+pub mod check;
 pub mod curseforge;
 pub mod install;
 pub mod local;
@@ -64,6 +65,9 @@ pub struct SearchQuery {
     pub sort: SortOrder,
     pub offset: u32,
     pub limit: u32,
+    /// Modrinth's name for a category, e.g. `technology`.
+    #[serde(default)]
+    pub category: Option<String>,
 }
 
 /// One project in search results, from either source.

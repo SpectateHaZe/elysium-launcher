@@ -23,6 +23,49 @@ use crate::commands::AppState;
 /// Set once the user confirmed quitting while a game is running.
 static QUIT_CONFIRMED: AtomicBool = AtomicBool::new(false);
 
+/// Gives the window its taskbar icon. Tauri only sets the title bar one, and without this
+/// the taskbar shows whatever it cached for the exe's path, so an update that changes the
+/// logo keeps the old one.
+#[cfg(windows)]
+fn set_taskbar_icon(hwnd: *mut std::ffi::c_void) {
+    use std::ffi::c_void;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn LoadImageW(
+            module: *mut c_void,
+            name: *const u16,
+            kind: u32,
+            width: i32,
+            height: i32,
+            flags: u32,
+        ) -> *mut c_void;
+        fn SendMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> isize;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+    }
+    /// The icon tauri-build puts in the exe.
+    const APP_ICON: usize = 32512;
+    const IMAGE_ICON: u32 = 1;
+    const WM_SETICON: u32 = 0x80;
+    const ICON_BIG: usize = 1;
+    // SAFETY: `hwnd` is our own live window, and the icon is meant to last as long as the app.
+    unsafe {
+        let icon = LoadImageW(
+            GetModuleHandleW(std::ptr::null()),
+            APP_ICON as *const u16,
+            IMAGE_ICON,
+            64,
+            64,
+            0,
+        );
+        if !icon.is_null() {
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG, icon as isize);
+        }
+    }
+}
+
 #[tauri::command]
 fn quit(app: tauri::AppHandle) {
     QUIT_CONFIRMED.store(true, Ordering::SeqCst);
@@ -78,6 +121,12 @@ fn main() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .setup(|app| {
+            #[cfg(windows)]
+            for window in app.webview_windows().values() {
+                if let Ok(hwnd) = window.hwnd() {
+                    set_taskbar_icon(hwnd.0);
+                }
+            }
             // Instance pictures are the only local files the window may load.
             let paths = &app.state::<AppState>().paths;
             app.asset_protocol_scope()
@@ -191,8 +240,12 @@ fn main() {
             commands::config_delete,
             commands::export_pack,
             commands::content_list,
+            commands::installed_projects,
             commands::content_set_enabled,
             commands::content_remove,
+            commands::content_restore,
+            commands::content_check,
+            commands::resolve_links,
             commands::content_updates,
             commands::worlds,
             commands::manual_check,

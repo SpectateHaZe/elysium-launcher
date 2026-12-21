@@ -1356,11 +1356,34 @@ pub struct InstallRequest {
     pub replace_file: Option<String>,
 }
 
+/// Sends new files to the co-op host. If the host refuses or can't be reached, whatever
+/// wasn't sent is taken out again, so both sides keep the same mods.
+async fn push_installed(
+    inst: &Instance,
+    entries: &[content_install::ContentEntry],
+) -> elysium_core::Result<()> {
+    let entries: Vec<_> = entries
+        .iter()
+        .filter(|e| elysium_core::sync::coop_pushable(&e.file))
+        .collect();
+    for (n, entry) in entries.iter().enumerate() {
+        // Local files have no source; the host reads their details from the jar.
+        let meta = entry.source.is_some().then_some(*entry);
+        if let Err(e) = elysium_core::sync::coop_push_file(inst, &entry.file, meta).await {
+            let left: Vec<String> = entries[n..].iter().map(|e| e.file.clone()).collect();
+            if let Err(undo) = elysium_core::sync::coop_rollback(inst, &left).await {
+                tracing::warn!("couldn't take back files the host refused: {undo}");
+            }
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub fn install_content(state: State<'_, AppState>, request: InstallRequest) -> CmdResult<u64> {
     let inst = state.instances.get(&request.instance_id).map_err(err)?;
     let content = state.content();
-    let http = state.http.clone();
     let hub = Arc::clone(&state.coop_hub);
     let (id, progress, job) = state.jobs.start(format!("Installing {}", request.title));
     tauri::async_runtime::spawn(async move {
@@ -1380,25 +1403,12 @@ pub fn install_content(state: State<'_, AppState>, request: InstallRequest) -> C
             Ok(report) => {
                 if elysium_core::sync::is_coop_guest(&inst) {
                     progress.set_stage("Pushing to co-op host", 0);
-                    let mut push_err = None;
-                    for entry in &report.installed {
-                        if let Err(e) = elysium_core::sync::coop_push_file(
-                            &http,
-                            &inst,
-                            &entry.file,
-                            Some(entry),
-                        )
-                        .await
-                        {
-                            push_err = Some(e);
-                            break;
-                        }
-                    }
+                    let push_err = push_installed(&inst, &report.installed).await.err();
                     if push_err.is_none()
                         && let Some(old_rel) = request.replace_file.as_deref()
                         && !report.installed.iter().any(|e| e.file == old_rel)
                     {
-                        let _ = elysium_core::sync::coop_delete_file(&http, &inst, old_rel).await;
+                        let _ = elysium_core::sync::coop_delete_file(&inst, old_rel).await;
                     }
                     match push_err {
                         Some(e) => Err(e),
@@ -1445,10 +1455,11 @@ pub async fn install_local_content(
     .await
     .map_err(err)??;
     if elysium_core::sync::is_coop_guest(&inst) {
-        for rel in &added {
-            elysium_core::sync::coop_push_file(&state.http, &inst, rel, None)
-                .await
-                .map_err(err)?;
+        for (n, rel) in added.iter().enumerate() {
+            if let Err(e) = elysium_core::sync::coop_push_file(&inst, rel, None).await {
+                let _ = elysium_core::sync::coop_rollback(&inst, &added[n..]).await;
+                return Err(err(e));
+            }
         }
     } else if elysium_core::sync::is_coop_host(&inst) {
         for rel in &added {
@@ -1638,6 +1649,22 @@ pub struct CoopHostView {
     pub events: Vec<elysium_core::sync::CoopEvent>,
 }
 
+/// Asking the router takes seconds, so the answer is reused for a while. `fresh` asks again.
+async fn cached_reach(http: &Http, fresh: bool) -> elysium_core::sync::Reach {
+    static LAST: Mutex<Option<(std::time::Instant, elysium_core::sync::Reach)>> = Mutex::new(None);
+    if !fresh
+        && let Some((at, reach)) = lock(&LAST).as_ref()
+        && at.elapsed().as_secs() < 600
+    {
+        return reach.clone();
+    }
+    let reach = elysium_core::sync::reach(http).await;
+    if !reach.addrs.is_empty() {
+        *lock(&LAST) = Some((std::time::Instant::now(), reach.clone()));
+    }
+    reach
+}
+
 fn combine_addrs(reach: &elysium_core::sync::Reach, custom_addr: Option<&str>) -> Vec<String> {
     let mut addrs = Vec::new();
     if let Some(c) = custom_addr {
@@ -1667,7 +1694,7 @@ pub async fn coop_host_status(state: State<'_, AppState>, id: String) -> CmdResu
         });
     };
     ensure_sync_server(state.instances.clone(), Arc::clone(&state.coop_hub)).await?;
-    let reach = elysium_core::sync::reach(&state.http).await;
+    let reach = cached_reach(&state.http, false).await;
     let addrs = combine_addrs(&reach, cfg.custom_addr.as_deref());
     let code = if addrs.is_empty() {
         None
@@ -1699,6 +1726,7 @@ pub async fn coop_start(
     id: String,
     permissions: elysium_core::sync::CoopPermissions,
     custom_addr: Option<String>,
+    refresh: Option<bool>,
 ) -> CmdResult<CoopHostView> {
     let inst = state.instances.get(&id).map_err(err)?;
     let was_coop = elysium_core::sync::is_coop_host(&inst);
@@ -1710,9 +1738,13 @@ pub async fn coop_start(
         }
         return Err(e);
     }
+    if !was_coop {
+        let (hub, inst) = (Arc::clone(&state.coop_hub), inst.clone());
+        tauri::async_runtime::spawn_blocking(move || hub.warm(&inst));
+    }
     let cfg = elysium_core::sync::coop_host_config(&inst);
     let normalized_custom = cfg.as_ref().and_then(|c| c.custom_addr.clone());
-    let reach = elysium_core::sync::reach(&state.http).await;
+    let reach = cached_reach(&state.http, refresh.unwrap_or(false)).await;
     let addrs = combine_addrs(&reach, normalized_custom.as_deref());
     if addrs.is_empty() {
         if !was_coop {
@@ -1814,7 +1846,7 @@ pub async fn coop_guest_status(
     id: String,
 ) -> CmdResult<elysium_core::sync::CoopGuestStatus> {
     let inst = state.instances.get(&id).map_err(err)?;
-    elysium_core::sync::coop_guest_status(&state.http, &inst)
+    elysium_core::sync::coop_guest_status(&inst)
         .await
         .map_err(err)
 }
@@ -1881,7 +1913,6 @@ pub async fn config_write(
     let inst = state.instances.get(&id).map_err(err)?;
     if elysium_core::sync::is_coop_guest(&inst) {
         return elysium_core::sync::coop_push_config(
-            &state.http,
             &inst,
             &path,
             &content,
@@ -1892,6 +1923,18 @@ pub async fn config_write(
         .map_err(err);
     }
     let existed = elysium_core::configs::exists(&inst, &path);
+    // A teammate (or the game) may have changed it since it was opened here.
+    if !force.unwrap_or(false)
+        && existed
+        && let Some(base) = &base_sha1
+        && let Ok(now) = elysium_core::configs::read(&inst, &path)
+        && !now.sha1.eq_ignore_ascii_case(base)
+    {
+        return Ok(elysium_core::sync::ConfigSaveOutcome::Conflict {
+            current_sha1: now.sha1,
+            current_content: Some(now.content),
+        });
+    }
     let inst_copy = inst.clone();
     let path_copy = path.clone();
     let saved = tokio::task::spawn_blocking(move || {
@@ -1920,7 +1963,7 @@ pub async fn config_write(
 pub async fn config_delete(state: State<'_, AppState>, id: String, path: String) -> CmdResult<()> {
     let inst = state.instances.get(&id).map_err(err)?;
     if elysium_core::sync::is_coop_guest(&inst) {
-        elysium_core::sync::coop_delete_file(&state.http, &inst, &path)
+        elysium_core::sync::coop_delete_file(&inst, &path)
             .await
             .map_err(err)?;
     }
@@ -1964,6 +2007,17 @@ pub fn content_list(state: State<'_, AppState>, id: String) -> CmdResult<Vec<Ins
     content_install::list(&state.instances.get(&id).map_err(err)?).map_err(err)
 }
 
+/// Every Modrinth and CurseForge project the instance already has, whichever site its
+/// files came from.
+#[tauri::command]
+pub async fn installed_projects(
+    state: State<'_, AppState>,
+    id: String,
+) -> CmdResult<Vec<content_install::InstalledProject>> {
+    let inst = state.instances.get(&id).map_err(err)?;
+    state.content().installed_projects(&inst).await.map_err(err)
+}
+
 #[tauri::command]
 pub async fn content_set_enabled(
     state: State<'_, AppState>,
@@ -1973,7 +2027,7 @@ pub async fn content_set_enabled(
 ) -> CmdResult<()> {
     let inst = state.instances.get(&id).map_err(err)?;
     if elysium_core::sync::is_coop_guest(&inst) {
-        elysium_core::sync::coop_toggle_content(&state.http, &inst, &file, enabled)
+        elysium_core::sync::coop_toggle_content(&inst, &file, enabled)
             .await
             .map_err(err)?;
     }
@@ -1994,15 +2048,22 @@ pub async fn content_set_enabled(
     Ok(())
 }
 
+/// Removes content and returns a token that brings it back.
 #[tauri::command]
-pub async fn content_remove(state: State<'_, AppState>, id: String, file: String) -> CmdResult<()> {
+pub async fn content_remove(
+    state: State<'_, AppState>,
+    id: String,
+    file: String,
+) -> CmdResult<String> {
     let inst = state.instances.get(&id).map_err(err)?;
-    if elysium_core::sync::is_coop_guest(&inst) {
-        elysium_core::sync::coop_delete_file(&state.http, &inst, &file)
-            .await
-            .map_err(err)?;
+    // Taken out here first: a file the game has locked must not vanish from the host only.
+    let token = content_install::remove_undoable(&inst, &file).map_err(err)?;
+    if elysium_core::sync::is_coop_guest(&inst)
+        && let Err(e) = elysium_core::sync::coop_delete_file(&inst, &file).await
+    {
+        let _ = content_install::restore_removed(&inst, &token);
+        return Err(err(e));
     }
-    content_install::remove(&inst, &file).map_err(err)?;
     if elysium_core::sync::is_coop_host(&inst) {
         state.coop_hub.record(
             &inst.id,
@@ -2012,7 +2073,56 @@ pub async fn content_remove(state: State<'_, AppState>, id: String, file: String
             None,
         );
     }
+    Ok(token)
+}
+
+/// Puts removed content back.
+#[tauri::command]
+pub async fn content_restore(
+    state: State<'_, AppState>,
+    id: String,
+    token: String,
+) -> CmdResult<()> {
+    let inst = state.instances.get(&id).map_err(err)?;
+    let (path, entry) = content_install::restore_removed(&inst, &token).map_err(err)?;
+    if elysium_core::sync::is_coop_guest(&inst) {
+        if let Err(e) = elysium_core::sync::coop_push_file(&inst, &path, entry.as_ref()).await {
+            let base = path.strip_suffix(".disabled").unwrap_or(&path).to_owned();
+            let _ = elysium_core::sync::coop_rollback(&inst, &[base]).await;
+            return Err(err(e));
+        }
+    } else if elysium_core::sync::is_coop_host(&inst) {
+        state.coop_hub.record(
+            &inst.id,
+            "Host",
+            elysium_core::sync::CoopAction::Added,
+            &path,
+            entry.map(|e| e.title),
+        );
+    }
     Ok(())
+}
+
+/// Which mods need which, and what's missing or there twice.
+#[tauri::command]
+pub async fn content_check(
+    state: State<'_, AppState>,
+    id: String,
+) -> CmdResult<Vec<elysium_core::content::check::ModLinks>> {
+    let inst = state.instances.get(&id).map_err(err)?;
+    tokio::task::spawn_blocking(move || elysium_core::content::check::check(&inst))
+        .await
+        .map_err(err)?
+        .map_err(err)
+}
+
+/// Projects behind pasted Modrinth and CurseForge links.
+#[tauri::command]
+pub async fn resolve_links(
+    state: State<'_, AppState>,
+    text: String,
+) -> CmdResult<content_install::LinkedProjects> {
+    Ok(state.content().resolve_links(&text).await)
 }
 
 #[tauri::command]
@@ -2051,10 +2161,38 @@ pub struct ManualCheck {
     pub downloads_dir: Option<PathBuf>,
 }
 
+/// Files downloaded by hand reach the rest of a co-op build like any other install.
+async fn share_manual(
+    inst: &Instance,
+    hub: &elysium_core::sync::CoopHub,
+    items: &[ManualDownload],
+    found: &[String],
+) -> CmdResult<()> {
+    let entries: Vec<_> = items
+        .iter()
+        .filter(|i| found.contains(&i.entry.file))
+        .map(|i| i.entry.clone())
+        .collect();
+    if elysium_core::sync::is_coop_guest(inst) {
+        push_installed(inst, &entries).await.map_err(err)?;
+    } else if elysium_core::sync::is_coop_host(inst) {
+        for e in entries {
+            hub.record(
+                &inst.id,
+                "Host",
+                elysium_core::sync::CoopAction::Added,
+                e.file,
+                Some(e.title),
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Looks in the Downloads folder (and an optional custom folder) for files the player was
 /// asked to download by hand.
 #[tauri::command]
-pub fn manual_check(
+pub async fn manual_check(
     state: State<'_, AppState>,
     id: String,
     items: Vec<ManualDownload>,
@@ -2080,6 +2218,7 @@ pub fn manual_check(
         });
     }
     let report = content_install::collect_manual_in(&inst, &items, &scan_dirs, &[]).map_err(err)?;
+    share_manual(&inst, &state.coop_hub, &items, &report.found_files).await?;
     Ok(ManualCheck {
         found: report.found_titles,
         found_files: report.found_files,
@@ -2103,7 +2242,7 @@ pub fn manual_clear(state: State<'_, AppState>, id: String) -> CmdResult<()> {
 
 /// Matches explicitly picked or dropped files against pending manual downloads.
 #[tauri::command]
-pub fn manual_import_files(
+pub async fn manual_import_files(
     state: State<'_, AppState>,
     id: String,
     items: Vec<ManualDownload>,
@@ -2111,6 +2250,7 @@ pub fn manual_import_files(
 ) -> CmdResult<ManualCheck> {
     let inst = state.instances.get(&id).map_err(err)?;
     let report = content_install::collect_manual_in(&inst, &items, &[], &paths).map_err(err)?;
+    share_manual(&inst, &state.coop_hub, &items, &report.found_files).await?;
     Ok(ManualCheck {
         found: report.found_titles,
         found_files: report.found_files,
@@ -2509,7 +2649,6 @@ pub fn install_performance_mods(state: State<'_, AppState>, id: String) -> CmdRe
         }
     };
     let content = state.content();
-    let http = state.http.clone();
     let hub = Arc::clone(&state.coop_hub);
     let (job_id, progress, job) = state.jobs.start("Adding performance mods");
     tauri::async_runtime::spawn(async move {
@@ -2541,14 +2680,9 @@ pub fn install_performance_mods(state: State<'_, AppState>, id: String) -> CmdRe
                     have_renderer = true;
                 }
                 if elysium_core::sync::is_coop_guest(&inst) {
-                    for entry in &r.installed {
-                        let _ = elysium_core::sync::coop_push_file(
-                            &http,
-                            &inst,
-                            &entry.file,
-                            Some(entry),
-                        )
-                        .await;
+                    if let Err(e) = push_installed(&inst, &r.installed).await {
+                        jobs::finish::<Vec<String>>(&job, Err(e));
+                        return;
                     }
                 } else if elysium_core::sync::is_coop_host(&inst) {
                     for entry in &r.installed {

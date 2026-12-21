@@ -22,4 +22,5 @@
   .text .muted { font-size: 13px; line-height: 18px; }
   .control { flex: none; display: flex; align-items: center; gap: 8px; }
   .below { padding: 0 0 16px; }
+  .below:empty { display: none; }
 </style>

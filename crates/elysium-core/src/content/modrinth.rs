@@ -221,6 +221,9 @@ impl Modrinth {
         if let Some(l) = loader_facet(kind, q.loader) {
             facets.push(vec![format!("categories:{l}")]);
         }
+        if let Some(c) = &q.category {
+            facets.push(vec![format!("categories:{c}")]);
+        }
         let index = match q.sort {
             SortOrder::Relevance => "relevance",
             SortOrder::Downloads => "downloads",

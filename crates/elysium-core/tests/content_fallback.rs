@@ -261,8 +261,11 @@ async fn curseforge_blocked_file_with_different_hash_falls_back_by_modrinth_slug
     assert!(report.manual.is_empty());
     assert_eq!(report.via_modrinth, ["InSight Chests"]);
     assert_eq!(
-        std::fs::read(inst.game_dir().join("mods/insight-chests-neoforge-1.21.1-1.0.5.jar"))
-            .unwrap(),
+        std::fs::read(
+            inst.game_dir()
+                .join("mods/insight-chests-neoforge-1.21.1-1.0.5.jar")
+        )
+        .unwrap(),
         mr_jar
     );
     assert_eq!(

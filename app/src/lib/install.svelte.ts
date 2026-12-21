@@ -1,7 +1,7 @@
 // Starting installs and reacting when they finish (shared by Discover and the sheet).
 import { app } from "./store.svelte";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { api, errorText, type ContentKind, type InstallReport, type PackImport, type ProjectHit } from "./api";
+import { api, errorText, type ContentKind, type InstalledProject, type InstallReport, type PackImport, type ProjectHit, type SortOrder, type SourceFilter } from "./api";
 
 function plural(n: number, word: string) {
   return `${n} ${word}${n === 1 ? "" : "s"}`;
@@ -121,6 +121,94 @@ export async function importPackFile(path?: string) {
 export function key(hit: { source: string; id: string }) {
   return `${hit.source}:${hit.id}`;
 }
+
+/** Same reduction as `title_key` in the core: no case, spacing or [loader] tags. */
+function titleKey(title: string) {
+  const letters = (t: string) => t.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+  return letters(title.replace(/\[[^\]]*\]|\([^)]*\)/g, "")) || letters(title);
+}
+
+/** Whether the instance has this project, even if its file came from the other site. */
+export function findInstalled(have: InstalledProject[], hit: ProjectHit): InstalledProject | null {
+  const title = titleKey(hit.title);
+  return have.find((h) => {
+    const id = h[hit.source];
+    return id ? id === hit.id : h.kind === hit.kind && h.title === title;
+  }) ?? null;
+}
+
+/** Adds several projects one after another, then says how it went once. */
+export async function installMany(hits: ProjectHit[]) {
+  let added = 0;
+  for (const hit of hits) {
+    if (await installProject(hit)) added++;
+  }
+  if (hits.length > 1) app.toast(added === hits.length ? `Added ${plural(added, "project")}` : `Added ${added} of ${hits.length}`);
+}
+
+type Removable = { file: string; title: string };
+
+/** Removes content, asking first when other mods can't run without it. */
+export async function removeContent(instanceId: string, items: Removable[]) {
+  if (!items.length) return;
+  const files = new Set(items.map((i) => i.file));
+  const links = await api.contentCheck(instanceId).catch(() => []);
+  const dependents = new Set(links.filter((l) => files.has(l.file)).flatMap((l) => l.needed_by).filter((f) => !files.has(f)));
+  if (dependents.size) {
+    const titles = new Map((await api.contentList(instanceId).catch(() => [])).map((i) => [i.entry.file, i.entry.title]));
+    app.dialog = { removeContent: { instanceId, items, dependents: [...dependents].map((f) => titles.get(f) ?? f.replace(/^mods\//, "")) } };
+    return;
+  }
+  await removeNow(instanceId, items);
+}
+
+export async function removeNow(instanceId: string, items: Removable[]) {
+  const tokens: string[] = [];
+  let error: string | null = null;
+  for (const item of items) {
+    try {
+      tokens.push(await api.contentRemove(instanceId, item.file));
+    } catch (e) {
+      error = errorText(e);
+    }
+  }
+  changed();
+  if (error) app.toast(tokens.length ? `Removed ${tokens.length} of ${items.length}. ${error}` : error);
+  else {
+    app.toast(items.length === 1 ? `Removed ${items[0]!.title}` : `Removed ${items.length} items`, {
+      label: "Undo",
+      run: () => void restore(instanceId, tokens),
+    });
+  }
+}
+
+async function restore(instanceId: string, tokens: string[]) {
+  let error: string | null = null;
+  for (const t of tokens) {
+    try {
+      await api.contentRestore(instanceId, t);
+    } catch (e) {
+      error = errorText(e);
+    }
+  }
+  changed();
+  app.toast(error ?? (tokens.length === 1 ? "Put it back" : `Put back ${tokens.length} items`));
+}
+
+function changed() {
+  app.overviewEpoch++;
+  installedVersion.bump();
+}
+
+/** What Discover is showing, kept while you look at other pages. */
+export const discover = $state({
+  kind: "mod" as ContentKind,
+  source: "all" as SourceFilter,
+  sort: "relevance" as SortOrder,
+  category: "",
+  query: "",
+  hideInstalled: false,
+});
 
 /** Projects with an install in progress (reactive). */
 export const pending = new (class {

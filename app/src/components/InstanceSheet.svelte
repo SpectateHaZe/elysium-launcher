@@ -525,6 +525,7 @@
   header { display: flex; align-items: center; justify-content: space-between; padding: 20px 16px 8px 28px; }
   .content { overflow-y: auto; padding: 12px 28px 28px; display: flex; flex-direction: column; gap: 28px; }
   section > p { margin: 2px 0 12px; }
+  section > h3 + .group { margin-top: 10px; }
   section > h3 { font-size: 20px; font-weight: 750; letter-spacing: -0.02em; }
   .field input { background: var(--card); }
   .size { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }

@@ -9,6 +9,15 @@
 
   const s = $derived(app.settings!);
 
+  const TABS = [
+    ["appearance", "Appearance"],
+    ["play", "Playing"],
+    ["java", "Java and memory"],
+    ["services", "Services"],
+    ["storage", "Storage"],
+  ] as const;
+  const tab = $derived(app.settingsTab);
+
   let cfKey = $state("");
   let dlDraft = $state<number | null>(null);
   const dlCount = $derived(dlDraft ?? s.concurrent_downloads);
@@ -95,18 +104,24 @@
 </script>
 
 <div class="scroll"><div class="page">
-  <h1 class="headline big">Settings</h1>
-  <p class="body-l muted intro">Defaults for every instance. Each instance can override them in its own settings.</p>
+  <h1 class="page-title">Settings</h1>
+  <p class="body-m muted intro">Defaults for every instance. An instance can override them in its own settings.</p>
+  <div class="segmented tabs" role="group" aria-label="Settings sections">
+    {#each TABS as [id, label] (id)}
+      <button class="state" aria-pressed={tab === id} onclick={() => (app.settingsTab = id)}>{label}</button>
+    {/each}
+  </div>
 
+  {#if tab === "appearance"}
   <section>
-    <h2 class="title-l">Appearance</h2>
     <div class="group">
       <AppearanceSettings />
     </div>
   </section>
 
+  {:else if tab === "play"}
   <section>
-    <h2 class="title-l">Play</h2>
+    <h2 class="title-l">Launching</h2>
     <div class="group">
       <Row title="Always open games in the Minecraft Launcher" description="Like the CurseForge app: Elysium installs everything, then the official launcher signs you in and starts the game. Without an account here, this happens automatically.">
         <input class="switch" type="checkbox" aria-label="Always open games in the Minecraft Launcher" checked={s.always_official_launcher} onchange={(e) => set({ always_official_launcher: e.currentTarget.checked })} />
@@ -116,7 +131,7 @@
       </Row>
       {#if s.auto_backup}
         <Row title="Backups to keep" description="For each world">
-          <select class="keep" value={s.backups_kept} onchange={(e) => set({ backups_kept: +e.currentTarget.value })} aria-label="Backups to keep">
+          <select class="select" value={s.backups_kept} onchange={(e) => set({ backups_kept: +e.currentTarget.value })} aria-label="Backups to keep">
             {#each [3, 5, 10, 20] as n (n)}<option value={n}>{n}</option>{/each}
           </select>
         </Row>
@@ -124,14 +139,6 @@
       <Row title="Ask before deleting instances" description="Shared instances are deleted from the launcher they came from too.">
         <input class="switch" type="checkbox" aria-label="Ask before deleting instances" checked={s.confirm_delete} onchange={(e) => set({ confirm_delete: e.currentTarget.checked })} />
       </Row>
-      <Row title="Store identical mods once (experimental)" description="Instances that use the same mod or pack file share one copy on disk. Each instance still works on its own, and removing a mod from one leaves the others alone.">
-        <input class="switch" type="checkbox" aria-label="Store identical mods once" checked={s.share_files} onchange={(e) => toggleShare(e.currentTarget.checked)} />
-      </Row>
-      {#if s.share_files}
-        <Row title={sharing ? "Looking for identical files" : shared ? `Saving ${bytes(shared.saved)}` : "Shared storage is on"} description="Runs when you turn it on. Run it again after adding instances or mods.">
-          <button class="btn tonal state" disabled={sharing} onclick={runShare}>{sharing ? "Working" : "Run now"}</button>
-        </Row>
-      {/if}
       {#if sys?.discord_available}
         <Row title="Show what you're playing on Discord">
           <input class="switch" type="checkbox" aria-label="Show what you're playing on Discord" checked={s.discord_presence} onchange={(e) => set({ discord_presence: e.currentTarget.checked })} />
@@ -140,6 +147,34 @@
     </div>
   </section>
 
+  <section>
+    <h2 class="title-l">Game window</h2>
+    <div class="group">
+    <Row title="Fixed window size" description="Start the game window at a set size">
+      <input class="switch" type="checkbox" aria-label="Fixed window size" checked={s.resolution !== null} onchange={(e) => set({ resolution: e.currentTarget.checked ? { width: 1280, height: 720 } : null })} />
+      {#snippet below()}
+        {#if s.resolution}
+          {@const r = s.resolution}
+          <div class="size">
+            <label class="field">
+              <input type="number" min="320" max="7680" value={r.width} placeholder=" " onchange={(e) => set({ resolution: { ...r, width: clamp(+e.currentTarget.value, 320, 7680, r.width) } })} />
+              <span class="float">Width</span>
+            </label>
+            <label class="field">
+              <input type="number" min="240" max="4320" value={r.height} placeholder=" " onchange={(e) => set({ resolution: { ...r, height: clamp(+e.currentTarget.value, 240, 4320, r.height) } })} />
+              <span class="float">Height</span>
+            </label>
+          </div>
+        {/if}
+      {/snippet}
+    </Row>
+    <Row title="Minimize while playing" description="Moves the launcher out of the way once the game starts">
+      <input class="switch" type="checkbox" aria-label="Minimize while playing" checked={s.hide_on_launch} onchange={(e) => set({ hide_on_launch: e.currentTarget.checked })} />
+    </Row>
+    </div>
+  </section>
+
+  {:else if tab === "java"}
   <section>
     <h2 class="title-l">Java</h2>
     <div class="group">
@@ -178,33 +213,7 @@
     </div>
   </section>
 
-  <section>
-    <h2 class="title-l">Game</h2>
-    <div class="group">
-    <Row title="Fixed window size" description="Start the game window at a set size">
-      <input class="switch" type="checkbox" aria-label="Fixed window size" checked={s.resolution !== null} onchange={(e) => set({ resolution: e.currentTarget.checked ? { width: 1280, height: 720 } : null })} />
-      {#snippet below()}
-        {#if s.resolution}
-          {@const r = s.resolution}
-          <div class="size">
-            <label class="field">
-              <input type="number" min="320" max="7680" value={r.width} placeholder=" " onchange={(e) => set({ resolution: { ...r, width: clamp(+e.currentTarget.value, 320, 7680, r.width) } })} />
-              <span class="float">Width</span>
-            </label>
-            <label class="field">
-              <input type="number" min="240" max="4320" value={r.height} placeholder=" " onchange={(e) => set({ resolution: { ...r, height: clamp(+e.currentTarget.value, 240, 4320, r.height) } })} />
-              <span class="float">Height</span>
-            </label>
-          </div>
-        {/if}
-      {/snippet}
-    </Row>
-    <Row title="Minimize while playing" description="Moves the launcher out of the way once the game starts">
-      <input class="switch" type="checkbox" aria-label="Minimize while playing" checked={s.hide_on_launch} onchange={(e) => set({ hide_on_launch: e.currentTarget.checked })} />
-    </Row>
-    </div>
-  </section>
-
+  {:else if tab === "services"}
   <section>
     <h2 class="title-l">Accounts and services</h2>
     <div class="group">
@@ -245,8 +254,8 @@
     </section>
   {/if}
 
+  {:else}
   <section>
-    <h2 class="title-l">Downloads and storage</h2>
     <div class="group">
     <Row title="Parallel downloads" description="Lower this on slow or unreliable connections">
       <span class="title-m count">{dlCount}</span>
@@ -264,11 +273,21 @@
         />
       {/snippet}
     </Row>
+      <Row title="Store identical mods once (experimental)" description="Instances that use the same mod or pack file share one copy on disk. Each instance still works on its own, and removing a mod from one leaves the others alone.">
+        <input class="switch" type="checkbox" aria-label="Store identical mods once" checked={s.share_files} onchange={(e) => toggleShare(e.currentTarget.checked)} />
+      </Row>
+      {#if s.share_files}
+        <Row title={sharing ? "Looking for identical files" : shared ? `Saving ${bytes(shared.saved)}` : "Shared storage is on"} description="Runs when you turn it on. Run it again after adding instances or mods.">
+          <button class="btn tonal state" disabled={sharing} onclick={runShare}>{sharing ? "Working" : "Run now"}</button>
+        </Row>
+      {/if}
     <Row title="Data folder" description={app.dataDir}>
       <button class="btn outlined state" onclick={() => api.openFolder("data").catch((e) => app.toast(String(e)))}>Open</button>
     </Row>
     </div>
   </section>
+
+  {/if}
 
   <p class="body-s muted version">Elysium Launcher {app.version}</p>
 </div>
@@ -276,20 +295,15 @@
 
 <style>
   .scroll { height: 100%; overflow-y: auto; }
-  .page { padding: 56px 36px 72px 24px; max-width: 1280px; }
-  .big { font-size: 56px; }
-  .intro { margin: 10px 0 8px; max-width: 54ch; }
-  section { padding-top: 36px; }
+  .page { padding: 32px 36px 72px 24px; max-width: 1200px; }
+  .intro { margin: 4px 0 20px; }
+  section { padding-top: 28px; }
   section h2 { margin: 0 0 12px 4px; }
   .lead { padding: 14px 0 4px; }
   .size { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; max-width: 360px; }
   .count { font-variant-numeric: tabular-nums; min-width: 2ch; text-align: right; font-weight: 700; }
   .key { display: flex; gap: 8px; align-items: center; }
   .link { appearance: none; border: 0; background: none; padding: 0; margin-left: 4px; color: var(--accent); font: inherit; font-weight: 600; cursor: pointer; }
-  .keep {
-    appearance: none; height: 34px; padding: 0 30px 0 14px; border: 0; border-radius: 10px; color: var(--label); font: inherit; font-weight: 600;
-    background: var(--fill) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath d='M3 4.5l3 3 3-3' stroke='%2386868b' stroke-width='1.6' fill='none' stroke-linecap='round'/%3E%3C/svg%3E") no-repeat right 10px center;
-  }
   .key .field { flex: 1; }
   .version { margin: 40px 0 0 4px; }
   .group :global(.memory) { padding: 4px 0 16px; }

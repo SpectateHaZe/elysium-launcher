@@ -197,6 +197,8 @@
   // a session finishes or content changes (never re-walked during preparing/running).
   const overviewCache = new Map<string, { epoch: number; data: Overview }>();
   let overview = $state<Overview | null>(null);
+  /** The current instance has been looked at, so "no screenshots" is known rather than assumed. */
+  let looked = $state(false);
   let washGlow = $state<string | null>(null);
   const reduceTransparency = $derived(!!(app.themePreview?.appearance ?? app.settings?.appearance)?.reduce_transparency);
 
@@ -224,6 +226,7 @@
   $effect(() => {
     const id = inst?.id;
     const epoch = app.overviewEpoch + installedVersion.n;
+    looked = false;
     if (!id) {
       overview = null;
       heroWorlds = [];
@@ -232,15 +235,23 @@
     const cached = overviewCache.get(id);
     if (cached && cached.epoch === epoch) {
       overview = cached.data;
+      looked = true;
     } else {
       overview = null;
       let live = true;
       api.instanceOverview(id)
         .then((o) => {
           overviewCache.set(id, { epoch, data: o });
-          if (live) overview = o;
+          if (live) {
+            overview = o;
+            looked = true;
+          }
         })
-        .catch(() => live && (overview = null));
+        .catch(() => {
+          if (!live) return;
+          overview = null;
+          looked = true;
+        });
       return () => { live = false; };
     }
   });
@@ -289,16 +300,38 @@
     return out;
   });
 
-  const shots = $derived(overview?.screenshots ?? []);
+  // What fills the hero: a large picture the player chose, then their screenshots.
+  // Pack icons are small, so they're shown at their own size instead.
+  type Slide = { path: string; src: string; taken: number | null };
+  let bigPicture = $state<string | null>(null);
+  const picture = $derived(inst ? iconSrc(inst) : null);
+  const slides = $derived.by((): Slide[] => {
+    const out: Slide[] = (overview?.screenshots ?? []).map((s) => ({ path: s.path, src: fileSrc(s.path), taken: s.taken }));
+    if (picture && bigPicture === picture) out.unshift({ path: "", src: picture, taken: null });
+    return out;
+  });
+  $effect(() => {
+    const src = picture;
+    if (!src) return;
+    const img = new Image();
+    img.onload = () => {
+      if (img.naturalWidth >= 900 && img.naturalWidth > img.naturalHeight * 1.2) bigPicture = src;
+    };
+    img.src = src;
+    return () => (img.onload = null);
+  });
   let shot = $state(0);
-  const current = $derived(shots[shot % Math.max(1, shots.length)]);
+  const current = $derived(slides[shot % Math.max(1, slides.length)]);
   $effect(() => {
     void inst?.id;
     shot = 0;
   });
   function step(d: number) {
-    shot = (shot + d + shots.length) % shots.length;
+    shot = (shot + d + slides.length) % slides.length;
   }
+
+  // Long pack names step down in size so they stay on two lines.
+  const nameSize = $derived(!inst || inst.name.length <= 12 ? "l" : inst.name.length <= 24 ? "m" : "s");
 
   function shotName(path: string): string {
     return path.split(/[\\/]/).pop() ?? path;
@@ -313,13 +346,35 @@
 
 <div class="home">
   {#if inst}
-    <section class="hero" class:raised={!inst.icon} aria-label={inst.name} style:--glow={glowColor(material, theme.dark)} oncontextmenu={(e) => app.openMenu(e, app.instanceMenu(inst))}>
+    <section class="hero" aria-label={inst.name} style:--glow={glowColor(material, theme.dark)} oncontextmenu={(e) => app.openMenu(e, app.instanceMenu(inst))}>
       {#key inst.id}
+      <div class="stage">
+      {#if current}
+        {#key current.src}
+          <div class="cover" in:fade={{ duration: 320 }}>
+            {#if current.path}
+              <button title="View screenshots ({shotName(current.path)})" aria-label="Open screenshot gallery" onclick={() => (lightboxPath = current.path)}>
+                <img src={current.src} alt="" decoding="async" />
+              </button>
+            {:else}
+              <img src={current.src} alt="" decoding="async" />
+            {/if}
+          </div>
+        {/key}
+      {:else if looked}
+        {#if washGlow}
+          <div class="wash" aria-hidden="true" in:fade={{ duration: 500 }}><img src={washGlow} alt="" /></div>
+        {/if}
+        <div class="art" aria-hidden="true" in:fly={{ y: 24, duration: 520, easing: cubicOut }}>
+          <InstanceArt {inst} size={248} radius={44} />
+        </div>
+      {/if}
       <div class="copy" in:fly={{ y: 14, duration: 420, easing: cubicOut }}>
         <p class="version">
+          {#if current}<span class="emblem" aria-hidden="true"><InstanceArt {inst} size={34} radius={9} /></span>{/if}
           {#if inst.loader === "horizon"}Horizon, Minecraft {inst.game_version} in Rust{:else}Minecraft {inst.game_version}{inst.loader !== "vanilla" ? ` with ${LOADER_NAMES[inst.loader]}` : ""}{/if}
         </p>
-        <h1 class="display">{inst.name}</h1>
+        <h1 class="display {nameSize}" title={inst.name}>{inst.name}</h1>
 
         <div class="status" aria-live="polite">
           {#if phase === "preparing" && session}
@@ -369,7 +424,7 @@
               <span class="icon filled">play_arrow</span>Play
             </button>
             {#if heroWorlds.length > 0 && inst.loader !== "horizon"}
-              <button class="icon-btn lg tonal state" title="Quick-play a world" aria-label="Quick-play a world" onclick={openWorldMenu}>
+              <button class="icon-btn tonal state" title="Quick-play a world" aria-label="Quick-play a world" onclick={openWorldMenu}>
                 <span class="icon">public</span>
               </button>
             {/if}
@@ -384,23 +439,26 @@
               title={inst.coop_host ? "Co-op hosting is live" : inst.coop_guest ? "Connected to a Co-op build" : "Build this pack together with friends"}
               onclick={() => (app.dialog = { coop: inst.id })}
             >
-              <span class="icon">groups</span>{inst.coop_host || inst.coop_guest ? "Co-op" : "Co-op"}
+              <span class="icon">groups</span>Co-op
             </button>
           {/if}
           <button class="btn lg tonal state" onclick={() => (app.sheetOpen = true)}>
             <span class="icon">tune</span>Settings
           </button>
-          <button class="icon-btn lg tonal state" title={inst.pinned ? "Unpin instance" : "Pin instance"} aria-label={inst.pinned ? "Unpin instance" : "Pin instance"} onclick={() => app.togglePin(inst)}>
-            <span class="icon" class:filled={inst.pinned}>keep</span>
-          </button>
-          <button class="icon-btn lg tonal state" title="Game log" aria-label="Game log" onclick={() => (app.route = { name: "logs", id: inst.id })}>
-            <span class="icon">terminal</span>
-          </button>
-          <button class="icon-btn lg tonal state" title="Open game folder" aria-label="Open game folder" onclick={() => api.openFolder("instance", inst.id).catch((e) => app.toast(errorText(e)))}>
-            <span class="icon">folder_open</span>
-          </button>
         </div>
-
+      </div>
+      {#if current && (slides.length > 1 || current.taken)}
+        <div class="shots" in:fade={{ duration: 300 }}>
+          {#if current.taken}<span>{relative(new Date(current.taken).toISOString()).replace(/^./, (c) => c.toUpperCase())}</span>{/if}
+          {#if slides.length > 1}
+            <button class="state" title="Previous screenshot" aria-label="Previous screenshot" onclick={() => step(-1)}><span class="icon">chevron_left</span></button>
+            <span class="num">{(shot % slides.length) + 1} of {slides.length}</span>
+            <button class="state" title="Next screenshot" aria-label="Next screenshot" onclick={() => step(1)}><span class="icon">chevron_right</span></button>
+          {/if}
+        </div>
+      {/if}
+      </div>
+      <div class="foot">
         <dl class="stats">
           {#each stats as s (s.label)}
             <div title={s.hint}>
@@ -409,48 +467,28 @@
             </div>
           {/each}
         </dl>
+        <div class="tools">
+          <button class="icon-btn state" title={inst.pinned ? "Unpin instance" : "Pin instance"} aria-label={inst.pinned ? "Unpin instance" : "Pin instance"} onclick={() => app.togglePin(inst)}>
+            <span class="icon" class:filled={inst.pinned}>keep</span>
+          </button>
+          <button class="icon-btn state" title="Game log" aria-label="Game log" onclick={() => (app.route = { name: "logs", id: inst.id })}>
+            <span class="icon">terminal</span>
+          </button>
+          <button class="icon-btn state" title="Open game folder" aria-label="Open game folder" onclick={() => api.openFolder("instance", inst.id).catch((e) => app.toast(errorText(e)))}>
+            <span class="icon">folder_open</span>
+          </button>
+          <button class="icon-btn state" title="More" aria-label="More actions" onclick={(e) => app.openMenu(e, app.instanceMenu(inst))}>
+            <span class="icon">more_horiz</span>
+          </button>
+        </div>
       </div>
-      {#if current}
-        {@const s = current}
-        {@const name = shotName(s.path)}
-        <figure class="gallery" aria-label="Screenshots" in:fade={{ duration: 300 }}>
-          <div class="frame">
-            {#key s.path}
-              <button class="pic" title="View gallery ({name})" aria-label="Open screenshot gallery" in:fade={{ duration: 220 }} onclick={() => (lightboxPath = s.path)}>
-                <img src={fileSrc(s.path)} alt="" decoding="async" />
-              </button>
-            {/key}
-            {#if shots.length > 1}
-              <button class="nav prev icon-btn state" title="Previous screenshot" aria-label="Previous screenshot" onclick={() => step(-1)}><span class="icon">chevron_left</span></button>
-              <button class="nav next icon-btn state" title="Next screenshot" aria-label="Next screenshot" onclick={() => step(1)}><span class="icon">chevron_right</span></button>
-            {/if}
-          </div>
-          <figcaption>
-            <span>{relative(new Date(s.taken).toISOString()).replace(/^./, (c) => c.toUpperCase())}</span>
-            {#if shots.length > 1}<span class="muted">{(shot % shots.length) + 1} of {shots.length}</span>{/if}
-          </figcaption>
-        </figure>
-      {/if}
-      {#if inst.icon}
-        {#if washGlow}
-          <div class="wash" aria-hidden="true" in:fade={{ duration: 500 }}>
-            <img src={washGlow} alt="" />
-          </div>
-        {/if}
-        <div class="backdrop" aria-hidden="true" in:fade={{ duration: 520 }}>
-          <img src={iconSrc(inst)} alt="" onerror={(e) => ((e.currentTarget as HTMLElement).hidden = true)} />
-        </div>
-      {:else}
-        <div class="art" aria-hidden="true" in:fly={{ y: 24, duration: 520, easing: cubicOut }}>
-          <InstanceArt {inst} size={340} radius={56} />
-        </div>
-      {/if}
       {/key}
     </section>
   {:else}
     <section class="hero empty" style:--glow={glowColor(materialFor("grass"), theme.dark)}>
+      <div class="stage">
       <div class="copy">
-        <h1 class="display">Pick a version to play</h1>
+        <h1 class="display m">Pick a version to play</h1>
         <p class="subhead lead">Create an instance, import a modpack or join a friend with a code.</p>
         <div class="actions">
           <button class="btn xl filled state" onclick={() => (app.dialog = "new-instance")}>
@@ -461,7 +499,8 @@
         </div>
       </div>
       <div class="art" aria-hidden="true">
-        <Block material={materialFor("grass")} key="welcome" size={340} />
+        <Block material={materialFor("grass")} key="welcome" size={248} />
+      </div>
       </div>
     </section>
   {/if}
@@ -478,7 +517,7 @@
               <input bind:this={searchEl} bind:value={query} placeholder="Search instances" />
             </label>
           {/if}
-          <select class="sort-select" value={sortBy} aria-label="Sort instances" onchange={(e) => setSort(e.currentTarget.value as LibrarySort)}>
+          <select class="select" value={sortBy} aria-label="Sort instances" onchange={(e) => setSort(e.currentTarget.value as LibrarySort)}>
             <option value="recent">Recent</option>
             <option value="name">Name</option>
             <option value="playtime">Playtime</option>
@@ -520,7 +559,7 @@
                 onkeydown={(e) => menuKey(e, i)}
               >
                 <span class="swatch state" style:background={tileColor(m, theme.dark)}>
-                  <InstanceArt inst={i} size={84} fill radius={28} />
+                  <InstanceArt inst={i} size={96} fill radius={28} />
                   {#if running}<span class="live">Playing</span>{/if}
                   {#if i.pinned}
                     <span class="badge pin" title="Pinned"><span class="icon filled">keep</span></span>
@@ -580,7 +619,7 @@
                   {#if running}<span class="live inline">Playing</span>{/if}
                 </span>
                 <span class="muted">{loaderText(i)}</span>
-                <span class="muted">{i.last_played ? relative(i.last_played) : "Never"}</span>
+                <span class="muted">{i.last_played ? relative(i.last_played).replace(/^./, (c) => c.toUpperCase()) : "Never"}</span>
                 <span class="muted c-num">{i.playtime_secs ? duration(i.playtime_secs) : "None"}</span>
               </button>
               {#if !running}
@@ -612,35 +651,54 @@
     padding: 16px 36px 56px 24px;
   }
 
-  /* The stage: a neutral surface lit in the instance's colour, with the block
-     rising out of the top edge like a product shot. */
+  /* The hero: the player's own screenshot (or the block) beside the copy, with the
+     facts in a bar below. Sized so the library is visible without scrolling. */
   .hero {
-    position: relative;
-    margin-top: 24px;
-    padding: 64px 440px 56px 64px;
-    min-height: 400px;
-    border-radius: 32px;
-    background:
-      radial-gradient(ellipse 44% 72% at 83% 44%, var(--glow), transparent 72%),
-      var(--card);
+    border-radius: 28px;
+    overflow: hidden;
+    background: var(--card);
     box-shadow: var(--shadow-card);
   }
-  .hero.raised { margin-top: 92px; }
-  /* With a picture there's no block on the right, so the copy may use the space. */
-  .hero:not(.raised) { padding-right: 64px; }
-  .copy { max-width: 680px; display: flex; flex-direction: column; }
-  .btn.lg { height: 48px; padding: 0 22px 0 18px; font-size: 16px; font-weight: 650; gap: 8px; }
+  .stage {
+    position: relative;
+    display: flex;
+    align-items: flex-end;
+    min-height: clamp(340px, 48vh, 560px);
+    padding: 40px 44px 36px;
+    background: radial-gradient(ellipse 44% 80% at 82% 50%, var(--glow), transparent 72%);
+  }
+  .copy { position: relative; z-index: 1; width: 100%; max-width: 600px; display: flex; flex-direction: column; pointer-events: none; }
+  .copy > .status, .copy > .actions, .copy > h1 { pointer-events: auto; }
+  .btn.xl { height: 52px; padding: 0 30px 0 24px; font-size: 18px; }
+  .btn.lg { height: 44px; padding: 0 18px 0 15px; gap: 7px; }
   .btn.coop-live { color: #30d158; }
   .version {
-    margin: 0 0 14px;
-    font-size: 19px;
-    line-height: 24px;
-    font-weight: 700;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin: 0 0 12px;
+    font-size: 16px;
+    line-height: 22px;
+    font-weight: 650;
     letter-spacing: -0.01em;
-    color: var(--accent);
+    color: var(--label-2);
   }
-  .display { overflow-wrap: anywhere; }
-  .status { margin: 22px 0 36px; min-height: 56px; display: flex; flex-direction: column; gap: 16px; max-width: 600px; color: var(--label-2); }
+  .emblem { flex: none; width: 34px; height: 34px; }
+  .display {
+    overflow-wrap: anywhere;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 3;
+    line-clamp: 3;
+    overflow: hidden;
+    /* Room for descenders inside the clipped box. */
+    padding-bottom: 0.12em;
+  }
+  .display.l { font-size: clamp(60px, 6.4vw, 92px); }
+  .display.m { font-size: clamp(46px, 4.6vw, 66px); line-height: 1.02; }
+  .display.s { font-size: clamp(36px, 3.4vw, 50px); line-height: 1.06; letter-spacing: -0.03em; }
+  .status { margin: 10px 0 24px; display: flex; flex-direction: column; gap: 14px; max-width: 540px; color: var(--label-2); }
+  .status .subhead { font-size: 17px; line-height: 24px; }
   .status .error { color: #ff3b30; }
   .diagnosis {
     padding: 14px 18px;
@@ -652,139 +710,81 @@
     gap: 4px;
   }
   .fixes { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
-  .lead { margin: 22px 0 36px; max-width: 34ch; color: var(--label-2); }
-  .actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .lead { margin: 12px 0 28px; max-width: 34ch; color: var(--label-2); }
+  .actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
   .art {
     position: absolute;
-    right: 44px;
-    top: -84px;
-    filter: drop-shadow(0 36px 32px rgb(0 0 0 / 0.25));
+    right: 8%;
+    top: 50%;
+    translate: 0 -50%;
+    filter: drop-shadow(0 28px 26px rgb(0 0 0 / 0.25));
   }
-  .wash {
-    position: absolute;
-    inset: 0;
-    border-radius: 32px;
-    overflow: hidden;
-    pointer-events: none;
-  }
+  .wash { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
   .wash img {
     width: 100%;
     height: 100%;
     object-fit: cover;
     opacity: 0.3;
     transform: scale(1.1);
-    -webkit-mask-image: linear-gradient(to right, transparent 10%, #000 70%);
     mask-image: linear-gradient(to right, transparent 10%, #000 70%);
   }
-  .backdrop {
+  .cover {
     position: absolute;
     inset: 0 0 0 auto;
-    width: min(52%, 820px);
-    border-radius: 0 32px 32px 0;
+    width: 68%;
     overflow: hidden;
-    pointer-events: none;
+    mask-image: linear-gradient(to right, transparent, rgb(0 0 0 / 0.22) 26%, #000 66%);
   }
-  .backdrop img {
-    width: 100%;
-    height: 100%;
-    object-fit: cover;
-    object-position: top center;
-    display: block;
-    -webkit-mask-image: linear-gradient(to right, transparent, #000 55%), linear-gradient(to top, transparent, #000 30%);
-    -webkit-mask-composite: source-in;
-    mask-image: linear-gradient(to right, transparent, #000 55%), linear-gradient(to top, transparent, #000 30%);
-    mask-composite: intersect;
+  .cover button { appearance: none; border: 0; padding: 0; width: 100%; height: 100%; background: none; cursor: zoom-in; display: block; }
+  .cover button:focus-visible { outline-offset: -6px; }
+  .cover img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .shots {
+    position: absolute;
+    z-index: 1;
+    right: 16px;
+    bottom: 16px;
+    height: 34px;
+    padding: 0 6px 0 14px;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    border-radius: 999px;
+    background: rgb(0 0 0 / 0.62);
+    color: #fff;
+    font-size: 13px;
+    font-weight: 600;
   }
-  .copy, .gallery { position: relative; z-index: 1; }
+  .shots > span:only-child { padding-right: 8px; }
+  .shots .num { font-variant-numeric: tabular-nums; }
+  .shots button { appearance: none; border: 0; width: 26px; height: 26px; border-radius: 50%; padding: 0; background: none; color: inherit; cursor: pointer; display: grid; place-items: center; }
+  .shots button:hover { background: rgb(255 255 255 / 0.18); }
+  .shots button .icon { font-size: 20px; }
   @media (max-width: 1100px) {
-    .hero { padding-right: 300px; }
-    .art { right: 20px; top: -52px; transform: scale(0.72); transform-origin: top right; }
+    .cover { width: 60%; }
+    .art { right: 28px; transform: scale(0.8); transform-origin: right center; }
   }
 
-  .stats {
-    margin: 40px 0 0;
-    padding-top: 22px;
-    border-top: 1px solid var(--separator);
-    display: flex;
-    flex-wrap: wrap;
-    gap: 16px 40px;
-  }
-  .stats div { display: flex; flex-direction: column; gap: 2px; }
+  .foot { display: flex; align-items: center; justify-content: space-between; gap: 16px 24px; padding: 14px 24px 14px 44px; border-top: 1px solid var(--separator); }
+  .tools { display: flex; gap: 2px; flex: none; }
+  .stats { margin: 0; display: flex; flex-wrap: wrap; gap: 10px 36px; min-width: 0; }
+  .stats div { display: flex; flex-direction: column; }
   .stats dt { font-size: 13px; line-height: 18px; color: var(--label-2); }
-  .stats dd { margin: 0; font-size: 22px; line-height: 28px; font-weight: 600; letter-spacing: -0.015em; font-variant-numeric: tabular-nums; }
+  .stats dd { margin: 0; font-size: 17px; line-height: 22px; font-weight: 650; letter-spacing: -0.012em; font-variant-numeric: tabular-nums; }
   .stats div[title] { cursor: help; }
 
-  /* Hero layout: copy on the left, the screenshot viewer filling the middle. */
-  .hero { display: flex; align-items: center; gap: 56px; }
-  .copy { flex: none; }
-  .gallery { flex: 1 1 0; min-width: 0; max-width: 780px; margin: -24px auto; display: flex; flex-direction: column; gap: 10px; }
-  .frame {
-    position: relative;
-    aspect-ratio: 16 / 9;
-    padding: 6px;
-    border-radius: 24px;
-    background: color-mix(in srgb, var(--label) 8%, transparent);
-    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--label) 10%, transparent), 0 24px 48px rgb(0 0 0 / 0.28);
-  }
-  .pic {
-    appearance: none;
-    border: 0;
-    padding: 0;
-    position: absolute;
-    inset: 6px;
-    border-radius: 18px;
-    overflow: hidden;
-    background: #000;
-    cursor: zoom-in;
-  }
-  .pic img { width: 100%; height: 100%; object-fit: cover; display: block; transition: transform 0.6s cubic-bezier(0.2, 0.8, 0.2, 1); }
-  .frame:hover .pic img { transform: scale(1.025); }
-  .nav {
-    position: absolute;
-    top: 50%;
-    translate: 0 -50%;
-    background: rgb(0 0 0 / 0.55);
-    color: #fff;
-    opacity: 0;
-    transition: opacity 0.2s ease;
-  }
-  .prev { left: 16px; }
-  .next { right: 16px; }
-  .frame:hover .nav, .nav:focus-visible { opacity: 1; }
-  figcaption { display: flex; justify-content: space-between; padding: 0 10px; font-size: 13px; line-height: 18px; color: var(--label-2); }
-  /* Too narrow for both side by side: the viewer moves under the stats. */
-  @media (max-width: 1500px) {
-    .hero { flex-wrap: wrap; }
-    .gallery { flex-basis: 100%; max-width: 560px; margin: 0; }
-  }
-
-  .library { margin-top: 64px; }
-  header { display: flex; align-items: center; gap: 16px; margin-bottom: 24px; flex-wrap: wrap; }
-  header h2 { flex: 1; min-width: 200px; }
+  .library { margin-top: 36px; }
+  header { display: flex; align-items: center; gap: 16px; margin-bottom: 18px; flex-wrap: wrap; }
+  header h2 { flex: 1; min-width: 160px; font-size: 30px; }
   .lib-controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
   .lib-controls .search { width: 220px; }
-  .sort-select {
-    appearance: none;
-    height: 36px;
-    padding: 0 30px 0 12px;
-    border: 0;
-    border-radius: 10px;
-    background: var(--fill) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath d='M3 4.5l3 3 3-3' stroke='%2386868b' stroke-width='1.6' fill='none' stroke-linecap='round'/%3E%3C/svg%3E") no-repeat right 10px center;
-    color: var(--label);
-    font: inherit;
-    font-size: 14px;
-    font-weight: 600;
-    cursor: pointer;
-  }
-
   .grid {
     list-style: none;
     margin: 0;
     padding: 0;
     display: grid;
     /* Tiles stretch so each row reaches both edges. */
-    grid-template-columns: repeat(auto-fill, minmax(164px, 1fr));
-    gap: 32px 24px;
+    grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
+    gap: 28px 20px;
   }
   .tile {
     appearance: none;
@@ -930,7 +930,7 @@
   .row:not(.head):hover { background: var(--fill); }
   .row.selected { background: var(--accent-soft); }
   .row.selected .full { color: var(--accent); }
-  .row.head { min-height: 32px; cursor: default; font-size: 13px; font-weight: 600; color: var(--label-3); }
+  .row.head { min-height: 32px; padding-right: 52px; cursor: default; font-size: 13px; font-weight: 600; color: var(--label-3); }
   .c-name { display: flex; align-items: center; gap: 12px; min-width: 0; }
   .full { font-weight: 650; overflow-wrap: anywhere; }
   .c-num { text-align: right; font-variant-numeric: tabular-nums; }

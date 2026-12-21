@@ -59,7 +59,12 @@
         } else if (!dirty) {
           void openFile(selectedPath, true);
         } else {
-          externalUpdate = true;
+          // Only warn if this file changed, not on every edit elsewhere in the pack.
+          const path = selectedPath;
+          const now = await api.configRead(id, path).catch(() => null);
+          if (mine === listSeq && path === selectedPath && dirty && now) {
+            externalUpdate = now.sha1 !== current?.sha1;
+          }
         }
       } else if (!selectedPath && list.length > 0) {
         const first = list.find((f) => f.editable) ?? list[0];
@@ -124,7 +129,7 @@
       const outcome = await api.configWrite(id, selectedPath, draft, base, force);
       if (outcome.status === "conflict") {
         conflict = { sha1: outcome.current_sha1, content: outcome.current_content };
-        app.toast("This config changed on the co-op host while you were editing it");
+        app.toast("This config changed while you were editing it");
         return;
       }
       current = outcome.file;
@@ -153,7 +158,7 @@
       draft = conflict.content;
       conflict = null;
       externalUpdate = false;
-      app.toast("Loaded the latest version from the host");
+      app.toast("Loaded the latest version");
     } else {
       void openFile(selectedPath);
     }
@@ -362,10 +367,10 @@
 
       {#if conflict}
         <div class="banner warn" role="alert">
-          <span class="body-s">This file changed on the co-op host while you were editing.</span>
+          <span class="body-s">This file changed somewhere else while you were editing.</span>
           <div class="banner-actions">
-            <button class="btn tonal state" onclick={loadHostVersion}>Load host version</button>
-            <button class="btn filled danger state" disabled={saving} onclick={() => void save(true)}>Overwrite host</button>
+            <button class="btn tonal state" onclick={loadHostVersion}>Load latest version</button>
+            <button class="btn filled danger state" disabled={saving} onclick={() => void save(true)}>Overwrite it</button>
           </div>
         </div>
       {:else if externalUpdate}

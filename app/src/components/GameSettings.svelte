@@ -161,14 +161,14 @@
 <svelte:window onkeydowncapture={onkeydown} onmousedowncapture={onpress} onmouseupcapture={onrelease} {onclickcapture} oncontextmenu={oncontextcapture} />
 
 <div class="scroll"><div class="page">
-  <h1 class="headline big">Game</h1>
-  <p class="body-l muted intro">
+  <h1 class="page-title">Game</h1>
+  <p class="body-m muted intro">
     Keybinds and settings every new or imported instance starts with. Instances you already have keep their own, and mods' keybinds aren't touched.
   </p>
 
   <div class="group">
     <Row title="Start from an instance" description="Copy the keybinds and settings you already use in one of your instances.">
-      <select bind:value={source} onchange={() => copyFrom(source)} aria-label="Copy from an instance">
+      <select class="select" bind:value={source} onchange={() => copyFrom(source)} aria-label="Copy from an instance">
         <option value="">Choose an instance</option>
         {#each app.instances.filter((i) => i.loader !== "horizon") as i (i.id)}<option value={i.id}>{i.name}</option>{/each}
       </select>
@@ -183,13 +183,14 @@
   {#if loaded}
     <section>
       <h2 class="title-l">Controls</h2>
-      <div class="group">
+      <div class="group keys">
         {#each VANILLA_KEYS as k (k.id)}
           {@const value = opts[`key_${k.id}`] ?? k.def}
           {@const custom = opts[`key_${k.id}`] !== undefined && value !== k.def}
+          <div class="cell">
           <Row title={k.label}>
             {#if value !== UNBOUND}
-              <button class="icon-btn state" title="Unbind {k.label}" aria-label="Unbind {k.label}" onclick={() => set(`key_${k.id}`, UNBOUND)}><span class="icon">block</span></button>
+              <button class="icon-btn state quiet" title="Unbind {k.label}" aria-label="Unbind {k.label}" onclick={() => set(`key_${k.id}`, UNBOUND)}><span class="icon">block</span></button>
             {/if}
             {#if custom}
               <button class="icon-btn state" title="Use the default, {keyLabel(k.def)}" aria-label="Reset {k.label}" onclick={() => set(`key_${k.id}`, null)}><span class="icon">undo</span></button>
@@ -201,8 +202,9 @@
               class:clash={(clashes.get(value) ?? 0) > 1}
               title={(clashes.get(value) ?? 0) > 1 ? "Also used by another action" : undefined}
               onclick={() => (capturing = capturing === k.id ? capturing : k.id)}
-            >{capturing === k.id ? "Press a key or button" : keyLabel(value)}</button>
+            >{capturing === k.id ? "Press a key" : keyLabel(value)}</button>
           </Row>
+          </div>
         {/each}
       </div>
     </section>
@@ -252,17 +254,21 @@
 
 <style>
   .scroll { height: 100%; overflow-y: auto; }
-  .page { padding: 56px 36px 72px 24px; max-width: 1280px; }
-  .big { font-size: 56px; }
-  .intro { margin: 10px 0 28px; max-width: 58ch; }
-  section { padding-top: 36px; }
+  .page { padding: 32px 36px 72px 24px; max-width: 1200px; }
+  .intro { margin: 4px 0 20px; max-width: 72ch; }
+  section { padding-top: 28px; }
   section h2 { margin: 0 0 12px 4px; }
   .group { padding: 0 20px; }
-  select { height: 36px; border-radius: 10px; border: 0; padding: 0 10px; background: var(--fill); color: var(--label); font: inherit; max-width: 260px; }
+/* Two columns, so every bind fits on about one screen. */
+  .keys { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); column-gap: 44px; overflow: hidden; }
+  .cell { border-bottom: 1px solid var(--separator); margin-bottom: -1px; padding-bottom: 1px; }
+  .cell :global(.row) { min-height: 52px; padding: 8px 0; }
+  .quiet { opacity: 0; }
+  .cell:hover .quiet, .quiet:focus-visible { opacity: 1; }
   .key {
     appearance: none;
     border: 0;
-    min-width: 140px;
+    min-width: 124px;
     height: 34px;
     padding: 0 14px;
     border-radius: 10px;

@@ -275,7 +275,7 @@ html, body {
   transition: left 250ms var(--ease), width 200ms var(--ease);
 }
 .switch:checked { background: var(--accent); }
-.switch:checked::after { left: 22px; }
+.switch:checked::after { left: 22px; background: var(--on-accent); }
 .switch:active::after { width: 33px; }
 .switch:checked:active::after { left: 16px; }
 
@@ -351,6 +351,28 @@ html, body {
 .segmented button[aria-pressed="true"] { background: var(--card); box-shadow: 0 3px 8px rgb(0 0 0 / 0.12), 0 0 0 0.5px rgb(0 0 0 / 0.04); }
 :root[data-theme="dark"] .segmented button[aria-pressed="true"] { background: var(--fill-strong); }
 .segmented .icon { font-size: 18px; }
+
+/* Dropdowns. */
+.select {
+  appearance: none;
+  height: 36px;
+  max-width: 280px;
+  padding: 0 32px 0 14px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--fill) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath d='M3 4.5l3 3 3-3' stroke='%2386868b' stroke-width='1.6' fill='none' stroke-linecap='round'/%3E%3C/svg%3E") no-repeat right 11px center;
+  color: var(--label);
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+.select:hover { background-color: var(--fill-strong); }
+.select option { background: var(--card); color: var(--label); }
+
+/* The name at the top of a page. */
+.page-title { font-size: 40px; line-height: 46px; font-weight: 700; letter-spacing: -0.03em; margin: 0; }
 
 /* Inset grouped lists (settings, accounts). */
 .group { background: var(--card); border-radius: 20px; padding: 4px 20px; box-shadow: var(--shadow-card); }

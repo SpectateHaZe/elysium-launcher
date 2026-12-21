@@ -4,7 +4,7 @@
   import { theme } from "./lib/dark.svelte";
   import { api, errorText, iconSrc } from "./lib/api";
   import { ambientGlow } from "./lib/blur";
-  import { importPackFile, installedVersion } from "./lib/install.svelte";
+  import { importPackFile, installedVersion, removeNow } from "./lib/install.svelte";
   import { convertFileSrc } from "@tauri-apps/api/core";
   import { getCurrentWebview } from "@tauri-apps/api/webview";
   import Rail from "./components/Rail.svelte";
@@ -176,7 +176,7 @@
           }
           const jars = paths.filter((p) => p.toLowerCase().endsWith(".jar"));
           if (jars.length) {
-            const targetId = app.route.name === "content" ? app.route.id : app.selected?.loader !== "horizon" ? app.selected?.id : null;
+            const targetId = app.route.name === "content" ? app.route.id : app.route.name === "discover" && app.targetId ? app.targetId : app.selected?.loader !== "horizon" ? app.selected?.id : null;
             if (!targetId) {
               app.toast("Select an instance before dropping mod files");
               return;
@@ -265,6 +265,7 @@
       ? app.instances.find((i) => i.id === (app.dialog as { duplicate: string }).duplicate)
       : undefined,
   );
+  const removing = $derived(app.dialog && typeof app.dialog === "object" && "removeContent" in app.dialog ? app.dialog.removeContent : null);
   const coopInst = $derived(
     app.dialog === "coop"
       ? (app.selected ?? null)
@@ -349,6 +350,15 @@
       onconfirm={() => api.quit()}
       oncancel={() => (app.dialog = null)}
     />
+  {:else if removing}
+    <ConfirmDialog
+      title={removing.items.length === 1 ? `Remove ${removing.items[0]!.title}?` : `Remove ${removing.items.length} mods?`}
+      body="{removing.dependents.slice(0, 5).join(", ")}{removing.dependents.length > 5 ? ` and ${removing.dependents.length - 5} more` : ""} can't run without {removing.items.length === 1 ? "it" : "them"}, so the game won't start until you remove {removing.dependents.length === 1 ? "that" : "those"} too."
+      confirm="Remove anyway"
+      danger
+      onconfirm={() => { const r = removing!; app.dialog = null; void removeNow(r.instanceId, r.items); }}
+      oncancel={() => (app.dialog = null)}
+    />
   {:else if duplicating}
     <DuplicateDialog inst={duplicating} onclose={() => (app.dialog = null)} />
   {:else if deleting}
@@ -406,10 +416,10 @@
     width: 120%;
     height: 120%;
     object-fit: cover;
-    opacity: 0.3;
+    opacity: 0.17;
     /* Pre-blurred on a 48×48 canvas so the GPU never runs a 96px fullscreen blur. */
   }
-  :global([data-theme="light"]) .ambient img { opacity: 0.22; }
+  :global([data-theme="light"]) .ambient img { opacity: 0.1; }
   main { position: relative; flex: 1; min-width: 0; height: 100%; }
   .page { position: absolute; inset: 0; }
   .fatal { padding: 64px; max-width: 640px; }
