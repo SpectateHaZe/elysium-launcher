@@ -535,7 +535,7 @@ export const api = {
   installPack: (source: Source, projectId: string, versionId: string, title: string, iconUrl: string | null) =>
     invoke<number>("install_pack", { request: { source, project_id: projectId, version_id: versionId, title, icon_url: iconUrl } }),
   importPackFile: (path: string) => invoke<number>("import_pack_file", { path }),
-  exportPack: (id: string, path: string) => invoke<void>("export_pack", { id, path }),
+  exportPack: (id: string, path: string) => invoke<number>("export_pack", { id, path }),
   shareStart: (id: string) => invoke<{ code: string; opened: boolean; port: number }>("share_start", { id }),
   shareStop: (id: string) => invoke<void>("share_stop", { id }),
   syncJoin: (code: string) => invoke<number>("sync_join", { code }),

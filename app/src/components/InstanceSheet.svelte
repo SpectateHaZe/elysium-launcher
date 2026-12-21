@@ -118,14 +118,23 @@
     }
   }
 
-  async function exportPack() {
-    const path = await saveDialog({ title: "Export as Modrinth pack", defaultPath: `${inst.name}.mrpack`, filters: [{ name: "Modrinth pack", extensions: ["mrpack"] }] });
-    if (!path) return;
+  let exporting = $state(false);
+
+  async function exportPack(ext: "zip" | "mrpack") {
+    const { id, name } = inst;
+    const format = ext === "zip" ? "CurseForge ZIP" : "Modrinth pack";
+    exporting = true;
     try {
-      await api.exportPack(inst.id, path);
-      app.toast(`Exported ${inst.name}`);
+      const path = await saveDialog({ title: "Export as " + format, defaultPath: `${name}.${ext}`, filters: [{ name: format, extensions: [ext] }] });
+      if (!path) return;
+      if (!path.toLowerCase().endsWith("." + ext)) throw new Error("Save as ." + ext);
+      const bytes = await api.exportPack(id, path);
+      const size = bytes < 1048576 ? Math.ceil(bytes / 1024) + " KB" : (bytes / 1048576).toFixed(1) + " MB";
+      app.toast(`Saved ${name} (${size})`);
     } catch (e) {
       app.toast(errorText(e));
+    } finally {
+      exporting = false;
     }
   }
 
@@ -457,8 +466,11 @@
         <button class="btn tonal state" disabled={running} onclick={() => { close(); app.dialog = { duplicate: inst.id }; }}>Duplicate</button>
       </Row>
       {#if inst.loader !== "horizon"}
+        <Row title="CurseForge ZIP" description="Friends download CurseForge files on import. Configs, local mods and other packs are bundled. Worlds stay private.">
+          <button class="btn tonal state" disabled={exporting} onclick={() => exportPack("zip")}>{exporting ? "Exporting?" : "Send as ZIP"}</button>
+        </Row>
         <Row title="Export as a Modrinth pack" description="Share this instance as a .mrpack others can import">
-          <button class="btn tonal state" onclick={exportPack}>Export</button>
+          <button class="btn tonal state" disabled={exporting} onclick={() => exportPack("mrpack")}>Export</button>
         </Row>
       {/if}
       <Row title="Repair files" description="Re-checks every game file, downloads anything damaged, then starts the game">

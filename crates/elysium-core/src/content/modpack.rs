@@ -1,4 +1,4 @@
-//! Modpacks: Modrinth `.mrpack` and CurseForge zips in, `.mrpack` out.
+//! Modpacks: Modrinth `.mrpack` and CurseForge zips import and export.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -388,8 +388,7 @@ impl ContentService {
         let result: Result<Vec<ManualDownload>> = async {
             progress.set_stage("Looking up pack files", 0);
             let mut files = cf.files_by_id(&file_ids).await?;
-            let mut returned: std::collections::HashSet<u64> =
-                files.iter().map(|f| f.id).collect();
+            let mut returned: std::collections::HashSet<u64> = files.iter().map(|f| f.id).collect();
             // If batch /v1/mods/files omitted any entry, try fetching it individually.
             let mut unresolved_manifest: Vec<(u64, u64)> = Vec::new();
             for &(pid, fid) in &manifest_files {
@@ -734,7 +733,64 @@ pub fn export_mrpack(instance: &Instance, out: &Path) -> Result<()> {
         dependencies: deps,
     };
 
-    let tmp = out.with_extension("mrpack.partial");
+    write_pack(instance, out, "modrinth.index.json", &mr, referenced, false)
+}
+
+pub fn export_curseforge(instance: &Instance, out: &Path) -> Result<()> {
+    use serde_json::json;
+    let cfg = &instance.config;
+    let mut loaders = Vec::new();
+    if cfg.loader != ModLoader::Vanilla {
+        let v = cfg
+            .loader_version
+            .as_deref()
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| Error::Invalid("Choose a loader version before exporting".into()))?;
+        loaders.push(
+            json!({"id": format!("{}-{v}",cfg.loader.name().to_lowercase()), "primary":true}),
+        );
+    }
+    let mut files = Vec::new();
+    let mut referenced = std::collections::HashSet::new();
+    for e in ContentIndex::load(instance)?.entries {
+        if e.source != Some(Source::CurseForge) || e.file.ends_with(".disabled") {
+            continue;
+        }
+        let id = |v: Option<String>| v?.parse::<u64>().ok().filter(|i| *i > 0);
+        let (Some(project), Some(file)) = (id(e.project_id), id(e.version_id)) else {
+            continue;
+        };
+        let path = safe_join(&instance.game_dir(), &e.file)?;
+        if !path.is_file() || path.is_symlink() {
+            continue;
+        }
+        if let Some(hash) = e.sha1
+            && !fsutil::sha1_file(&path)?.eq_ignore_ascii_case(&hash)
+        {
+            continue;
+        }
+        if referenced.insert(e.file) {
+            files.push(json!({"projectID":project,"fileID":file,"required":true}));
+        }
+    }
+    let manifest = json!({
+        "minecraft":{"version":cfg.game_version,"modLoaders":loaders},
+        "manifestType":"minecraftModpack","manifestVersion":1,"name":cfg.name,
+        "version":"1.0.0","author":"","files":files,"overrides":"overrides"
+    });
+    write_pack(instance, out, "manifest.json", &manifest, referenced, true)
+}
+
+fn write_pack(
+    instance: &Instance,
+    out: &Path,
+    index_name: &str,
+    index: &impl serde::Serialize,
+    referenced: std::collections::HashSet<String>,
+    compact: bool,
+) -> Result<()> {
+    let game_dir = instance.game_dir();
+    let tmp = out.with_extension(format!("{}.partial", uuid::Uuid::new_v4()));
     let write_res = (|| -> Result<()> {
         let file = std::fs::File::create(&tmp).at(&tmp)?;
         let mut zip = zip::ZipWriter::new(file);
@@ -744,9 +800,9 @@ pub fn export_mrpack(instance: &Instance, out: &Path) -> Result<()> {
             path: out.to_owned(),
             source: e,
         };
-        zip.start_file("modrinth.index.json", opts).map_err(zerr)?;
+        zip.start_file(index_name, opts).map_err(zerr)?;
         zip.write_all(
-            &serde_json::to_vec_pretty(&mr).map_err(|source| Error::Json {
+            &serde_json::to_vec_pretty(index).map_err(|source| Error::Json {
                 context: "index".into(),
                 source,
             })?,
@@ -806,6 +862,23 @@ pub fn export_mrpack(instance: &Instance, out: &Path) -> Result<()> {
                     .to_string_lossy()
                     .replace('\\', "/");
                 let top = rel.split('/').next().unwrap_or("");
+                if compact
+                    && !matches!(
+                        top,
+                        "mods"
+                            | "config"
+                            | "defaultconfigs"
+                            | "serverconfig"
+                            | "kubejs"
+                            | "scripts"
+                            | "resourcepacks"
+                            | "shaderpacks"
+                            | "global_packs"
+                            | "openloader"
+                    )
+                {
+                    continue;
+                }
                 if SKIP_DIRS.iter().any(|s| s.eq_ignore_ascii_case(top))
                     || (!rel.contains('/')
                         && SKIP_FILES.iter().any(|s| s.eq_ignore_ascii_case(top)))
@@ -930,5 +1003,32 @@ mod tests {
             !names.iter().any(|n| n.contains("mods/a.jar")),
             "referenced files are not duplicated"
         );
+
+        let mut index = ContentIndex::load(&inst).unwrap();
+        let e = &mut index.entries[0];
+        e.source = Some(Source::CurseForge);
+        e.project_id = Some("123".into());
+        e.version_id = Some("456".into());
+        e.url = None;
+        e.sha1 = Some(fsutil::sha1_file(&mods.join("a.jar")).unwrap());
+        index.save(&inst).unwrap();
+        std::fs::write(mods.join("local.jar"), b"dev").unwrap();
+        std::fs::write(inst.game_dir().join("private.txt"), b"private").unwrap();
+        let out = dir.path().join("pack.zip");
+        export_curseforge(&inst, &out).unwrap();
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
+        let manifest: Value =
+            serde_json::from_slice(&read_entry(&mut zip, &out, "manifest.json").unwrap()).unwrap();
+        assert_eq!(
+            manifest["files"],
+            serde_json::json!([{"projectID":123,"fileID":456,"required":true}])
+        );
+        assert_eq!(
+            manifest["minecraft"]["modLoaders"][0]["id"],
+            "fabric-0.16.9"
+        );
+        assert!(zip.by_name("overrides/config/a.toml").is_ok());
+        assert!(zip.by_name("overrides/mods/local.jar").is_ok());
+        assert_eq!(zip.len(), 3);
     }
 }

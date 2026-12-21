@@ -1943,9 +1943,19 @@ pub async fn config_delete(state: State<'_, AppState>, id: String, path: String)
 }
 
 #[tauri::command]
-pub fn export_pack(state: State<'_, AppState>, id: String, path: PathBuf) -> CmdResult<()> {
+pub async fn export_pack(state: State<'_, AppState>, id: String, path: PathBuf) -> CmdResult<u64> {
     let inst = state.instances.get(&id).map_err(err)?;
-    modpack::export_mrpack(&inst, &path).map_err(err)
+    tokio::task::spawn_blocking(move || {
+        match path.extension().and_then(|e| e.to_str()) {
+            Some(e) if e.eq_ignore_ascii_case("zip") => modpack::export_curseforge(&inst, &path),
+            Some(e) if e.eq_ignore_ascii_case("mrpack") => modpack::export_mrpack(&inst, &path),
+            _ => return Err("Save as .zip or .mrpack".to_string()),
+        }
+        .map_err(err)?;
+        Ok(std::fs::metadata(path).map_err(err)?.len())
+    })
+    .await
+    .map_err(err)?
 }
 
 #[tauri::command]
