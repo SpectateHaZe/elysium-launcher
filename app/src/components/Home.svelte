@@ -451,11 +451,13 @@
     <section class="hero empty" style:--glow={glowColor(materialFor("grass"), theme.dark)}>
       <div class="copy">
         <h1 class="display">Pick a version to play</h1>
-        <p class="subhead lead">Any Minecraft release, snapshot, beta or alpha. Elysium downloads the game and the right Java for it.</p>
+        <p class="subhead lead">Create an instance, import a modpack or join a friend with a code.</p>
         <div class="actions">
           <button class="btn xl filled state" onclick={() => (app.dialog = "new-instance")}>
             <span class="icon">add</span>New instance
           </button>
+          <button class="btn tonal state" onclick={() => (app.dialog = "import")}><span class="icon">move_to_inbox</span>Import</button>
+          <button class="btn text state" onclick={() => (app.dialog = "coop")}><span class="icon">groups</span>Co-op</button>
         </div>
       </div>
       <div class="art" aria-hidden="true">

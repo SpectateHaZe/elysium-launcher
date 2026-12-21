@@ -169,7 +169,7 @@
           draggingFiles = false;
           const paths = ev.payload.paths;
           if (!paths.length) return;
-          const mrpack = paths.find((p) => p.toLowerCase().endsWith(".mrpack"));
+          const mrpack = paths.find((p) => /\.(elysium|mrpack)$/i.test(p));
           if (mrpack) {
             void importPackFile(mrpack).catch((e) => app.toast(errorText(e)));
             return;
@@ -267,7 +267,7 @@
   );
   const coopInst = $derived(
     app.dialog === "coop"
-      ? app.selected
+      ? (app.selected ?? null)
       : app.dialog && typeof app.dialog === "object" && "coop" in app.dialog
         ? (app.instances.find((i) => i.id === (app.dialog as { coop: string }).coop) ?? null)
         : undefined,
@@ -322,7 +322,7 @@
       <div class="drop-card">
         <span class="icon">upload_file</span>
         <p class="title-l">Drop to install</p>
-        <p class="body-m muted">Modpacks (.mrpack, .zip) import as new instances; .jar files add to the active instance.</p>
+        <p class="body-m muted">Modpacks (.elysium, .mrpack, .zip) import as new instances; .jar files add to the active instance.</p>
       </div>
     </div>
   {/if}

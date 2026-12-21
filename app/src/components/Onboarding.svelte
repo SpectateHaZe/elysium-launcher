@@ -70,13 +70,11 @@
       <button class="btn text state" onclick={() => (offline = true)}>Play offline instead</button>
     {/if}
 
-    {#if found.length}
       <div class="import group">
         <span class="icon">move_to_inbox</span>
-        <span class="body-m">Found {found.length} instance{found.length === 1 ? "" : "s"} from other launchers.</span>
-        <button class="btn tonal state" onclick={() => { finish(); app.dialog = "import"; }}>Bring them over</button>
+        <span class="body-m">{#if found.length}Found {found.length} instance{found.length === 1 ? "" : "s"} from other launchers.{:else}Already have a modpack or share code?{/if}</span>
+        <button class="btn tonal state" onclick={() => { finish(); app.dialog = "import"; }}>Import</button>
       </div>
-    {/if}
   </div>
 </div>
 

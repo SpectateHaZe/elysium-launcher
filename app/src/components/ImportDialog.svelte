@@ -86,7 +86,7 @@
 <div class="scrim" role="presentation" onclick={() => !busy && (app.dialog = null)}></div>
 <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="import-title" use:trapFocus>
   <h2 class="headline" id="import-title">Import instances</h2>
-  <p class="body-s muted">Have a CurseForge export or a .mrpack? Choose Modpack file.</p>
+  <p class="body-s muted">Choose Modpack file to open a .elysium, .mrpack or CurseForge .zip file.</p>
   <p class="body-m muted">
     {linked
       ? "Elysium uses the other launcher's folders directly. Worlds, mods and settings are shared, so a change in one launcher shows up in the other."

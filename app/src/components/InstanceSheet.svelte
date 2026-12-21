@@ -120,9 +120,9 @@
 
   let exporting = $state(false);
 
-  async function exportPack(ext: "zip" | "mrpack") {
+  async function exportPack(ext: "elysium" | "zip" | "mrpack") {
     const { id, name } = inst;
-    const format = ext === "zip" ? "CurseForge ZIP" : "Modrinth pack";
+    const format = ext === "elysium" ? "Elysium pack" : ext === "zip" ? "CurseForge ZIP" : "Modrinth pack";
     exporting = true;
     try {
       const path = await saveDialog({ title: "Export as " + format, defaultPath: `${name}.${ext}`, filters: [{ name: format, extensions: [ext] }] });
@@ -466,6 +466,9 @@
         <button class="btn tonal state" disabled={running} onclick={() => { close(); app.dialog = { duplicate: inst.id }; }}>Duplicate</button>
       </Row>
       {#if inst.loader !== "horizon"}
+        <Row title="Export as an Elysium file" description="Share a .elysium pack with configs and local files. Elysium downloads matching Modrinth and CurseForge mods on import.">
+          <button class="btn tonal state" disabled={exporting} onclick={() => exportPack("elysium")}>Export .elysium</button>
+        </Row>
         <Row title="CurseForge ZIP" description="Friends download CurseForge files on import. Configs, local mods and other packs are bundled. Worlds stay private.">
           <button class="btn tonal state" disabled={exporting} onclick={() => exportPack("zip")}>{exporting ? "Exporting?" : "Send as ZIP"}</button>
         </Row>

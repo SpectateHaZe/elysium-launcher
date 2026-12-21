@@ -319,21 +319,37 @@ impl ContentService {
         concurrency: usize,
         progress: Arc<Progress>,
     ) -> Result<PackImport> {
-        let cf = self.curseforge.as_ref().ok_or_else(|| {
-            Error::Invalid("add a CurseForge API key in Settings to import CurseForge packs".into())
-        })?;
         let file = std::fs::File::open(pack).at(pack)?;
         let mut archive = zip::ZipArchive::new(file).map_err(|source| Error::Zip {
             path: pack.to_owned(),
             source,
         })?;
+        let native = pack
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("elysium"));
+        let manifest_name = if native {
+            "elysium.json"
+        } else {
+            "manifest.json"
+        };
         let manifest: Value =
-            serde_json::from_slice(&read_entry(&mut archive, pack, "manifest.json")?).map_err(
+            serde_json::from_slice(&read_entry(&mut archive, pack, manifest_name)?).map_err(
                 |source| Error::Json {
-                    context: "manifest.json".into(),
+                    context: manifest_name.into(),
                     source,
                 },
             )?;
+        let modrinth: Vec<ContentEntry> = if native {
+            if manifest["elysiumVersion"] != 1 {
+                return Err(Error::Invalid("Unsupported Elysium pack version".into()));
+            }
+            serde_json::from_value(manifest["modrinth"].clone()).map_err(|source| Error::Json {
+                context: manifest_name.into(),
+                source,
+            })?
+        } else {
+            Vec::new()
+        };
         let mc = manifest
             .pointer("/minecraft/version")
             .and_then(Value::as_str)
@@ -387,36 +403,47 @@ impl ContentService {
 
         let result: Result<Vec<ManualDownload>> = async {
             progress.set_stage("Looking up pack files", 0);
-            let mut files = cf.files_by_id(&file_ids).await?;
-            let mut returned: std::collections::HashSet<u64> = files.iter().map(|f| f.id).collect();
-            // If batch /v1/mods/files omitted any entry, try fetching it individually.
-            let mut unresolved_manifest: Vec<(u64, u64)> = Vec::new();
-            for &(pid, fid) in &manifest_files {
-                if returned.contains(&fid) {
-                    continue;
+            let (files, unresolved_manifest, mods) = if file_ids.is_empty() {
+                (Vec::new(), Vec::new(), HashMap::new())
+            } else {
+                let cf = self.curseforge.as_ref().ok_or_else(|| {
+                    Error::Invalid(
+                        "add a CurseForge API key in Settings to import CurseForge packs".into(),
+                    )
+                })?;
+                let mut files = cf.files_by_id(&file_ids).await?;
+                let mut returned: std::collections::HashSet<u64> =
+                    files.iter().map(|f| f.id).collect();
+                // If batch /v1/mods/files omitted any entry, try fetching it individually.
+                let mut unresolved_manifest: Vec<(u64, u64)> = Vec::new();
+                for &(pid, fid) in &manifest_files {
+                    if returned.contains(&fid) {
+                        continue;
+                    }
+                    if pid > 0
+                        && let Ok(single) = cf.file(pid, fid).await
+                    {
+                        returned.insert(single.id);
+                        files.push(single);
+                    } else {
+                        unresolved_manifest.push((pid, fid));
+                    }
                 }
-                if pid > 0
-                    && let Ok(single) = cf.file(pid, fid).await
-                {
-                    returned.insert(single.id);
-                    files.push(single);
-                } else {
-                    unresolved_manifest.push((pid, fid));
-                }
-            }
 
-            let mut mod_ids: Vec<u64> = files.iter().map(|f| f.mod_id).collect();
-            for &(pid, _) in &unresolved_manifest {
-                if pid > 0 {
-                    mod_ids.push(pid);
+                let mut mod_ids: Vec<u64> = files.iter().map(|f| f.mod_id).collect();
+                for &(pid, _) in &unresolved_manifest {
+                    if pid > 0 {
+                        mod_ids.push(pid);
+                    }
                 }
-            }
-            let mods: HashMap<u64, curseforge::CfMod> = cf
-                .mods(&mod_ids)
-                .await?
-                .into_iter()
-                .map(|m| (m.id, m))
-                .collect();
+                let mods: HashMap<u64, curseforge::CfMod> = cf
+                    .mods(&mod_ids)
+                    .await?
+                    .into_iter()
+                    .map(|m| (m.id, m))
+                    .collect();
+                (files, unresolved_manifest, mods)
+            };
             let blocked_hashes: Vec<String> = files
                 .iter()
                 .filter(|f| f.download_url.is_none())
@@ -628,6 +655,33 @@ impl ContentService {
                 });
             }
 
+            for e in modrinth {
+                let url = e
+                    .url
+                    .as_deref()
+                    .filter(|u| host_allowed(u))
+                    .ok_or_else(|| Error::Invalid("Invalid Modrinth download host".into()))?;
+                if e.source != Some(Source::Modrinth)
+                    || !matches!(
+                        e.file.split('/').next(),
+                        Some("mods" | "shaderpacks" | "resourcepacks")
+                    )
+                    || !e
+                        .sha1
+                        .as_ref()
+                        .is_some_and(|h| h.len() == 40 && h.bytes().all(|c| c.is_ascii_hexdigit()))
+                    || entries
+                        .iter()
+                        .any(|other| other.file.eq_ignore_ascii_case(&e.file))
+                {
+                    return Err(Error::Invalid("Invalid Elysium pack entry".into()));
+                }
+                tasks.push(
+                    DownloadTask::new(url, safe_join(&instance.game_dir(), &e.file)?)
+                        .sha1(e.sha1.clone()),
+                );
+                entries.push(e);
+            }
             progress.set_stage(format!("Downloading {name}"), 0);
             self.http_client()
                 .download_all(tasks, concurrency, Verify::Hash, Arc::clone(&progress))
@@ -737,6 +791,15 @@ pub fn export_mrpack(instance: &Instance, out: &Path) -> Result<()> {
 }
 
 pub fn export_curseforge(instance: &Instance, out: &Path) -> Result<()> {
+    export_manifest(instance, out, false)
+}
+
+pub fn export_elysium(instance: &Instance, out: &Path) -> Result<()> {
+    export_manifest(instance, out, true)
+}
+
+fn export_manifest(instance: &Instance, out: &Path, native: bool) -> Result<()> {
+    let mut modrinth = Vec::new();
     use serde_json::json;
     let cfg = &instance.config;
     let mut loaders = Vec::new();
@@ -753,6 +816,26 @@ pub fn export_curseforge(instance: &Instance, out: &Path) -> Result<()> {
     let mut files = Vec::new();
     let mut referenced = std::collections::HashSet::new();
     for e in ContentIndex::load(instance)?.entries {
+        if native
+            && e.source == Some(Source::Modrinth)
+            && e.url.as_deref().is_some_and(host_allowed)
+            && matches!(
+                e.file.split('/').next(),
+                Some("mods" | "shaderpacks" | "resourcepacks")
+            )
+            && !e.file.ends_with(".disabled")
+        {
+            let path = safe_join(&instance.game_dir(), &e.file)?;
+            if path.is_file()
+                && !path.is_symlink()
+                && let Some(hash) = &e.sha1
+                && fsutil::sha1_file(&path)?.eq_ignore_ascii_case(hash)
+                && referenced.insert(e.file.clone())
+            {
+                modrinth.push(e);
+            }
+            continue;
+        }
         if e.source != Some(Source::CurseForge) || e.file.ends_with(".disabled") {
             continue;
         }
@@ -773,11 +856,16 @@ pub fn export_curseforge(instance: &Instance, out: &Path) -> Result<()> {
             files.push(json!({"projectID":project,"fileID":file,"required":true}));
         }
     }
-    let manifest = json!({
+    let mut manifest = json!({
         "minecraft":{"version":cfg.game_version,"modLoaders":loaders},
         "manifestType":"minecraftModpack","manifestVersion":1,"name":cfg.name,
         "version":"1.0.0","author":"","files":files,"overrides":"overrides"
     });
+    if native {
+        manifest["elysiumVersion"] = json!(1);
+        manifest["modrinth"] = json!(modrinth);
+        return write_pack(instance, out, "elysium.json", &manifest, referenced, true);
+    }
     write_pack(instance, out, "manifest.json", &manifest, referenced, true)
 }
 
@@ -1030,5 +1118,47 @@ mod tests {
         assert!(zip.by_name("overrides/config/a.toml").is_ok());
         assert!(zip.by_name("overrides/mods/local.jar").is_ok());
         assert_eq!(zip.len(), 3);
+
+        let mut mr = index.entries[0].clone();
+        mr.source = Some(Source::Modrinth);
+        mr.file = "mods/b.jar".into();
+        mr.url = Some("https://cdn.modrinth.com/data/p/versions/v/b.jar".into());
+        std::fs::write(mods.join("b.jar"), b"abc").unwrap();
+        index.entries.push(mr);
+        index.save(&inst).unwrap();
+        let out = dir.path().join("mixed.elysium");
+        export_elysium(&inst, &out).unwrap();
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
+        let native: Value =
+            serde_json::from_slice(&read_entry(&mut zip, &out, "elysium.json").unwrap()).unwrap();
+        assert_eq!(native["files"], manifest["files"]);
+        assert_eq!(native["modrinth"][0]["file"], "mods/b.jar");
+        assert!(zip.by_name("overrides/mods/local.jar").is_ok());
+        assert!(zip.by_name("overrides/mods/a.jar").is_err());
+        assert!(zip.by_name("overrides/mods/b.jar").is_err());
+    }
+    #[tokio::test]
+    async fn native_roundtrip_without_curseforge() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = InstanceManager::new(dir.path());
+        let inst = mgr
+            .create_with("Local", "1.21.1", ModLoader::Fabric, Some("0.16.9".into()))
+            .unwrap();
+        std::fs::create_dir_all(inst.game_dir().join("config")).unwrap();
+        std::fs::write(inst.game_dir().join("config/test.toml"), "x=1").unwrap();
+        let out = dir.path().join("test.elysium");
+        export_elysium(&inst, &out).unwrap();
+        let svc = ContentService::new(crate::http::Http::new().unwrap(), "");
+        let result = svc
+            .import_curseforge_pack(&mgr, &out, None, 2, Arc::new(Progress::new()))
+            .await
+            .unwrap();
+        let copy = mgr.get(&result.instance_id).unwrap();
+        assert_ne!(copy.id, inst.id);
+        assert_eq!(copy.config.loader, ModLoader::Fabric);
+        assert_eq!(
+            std::fs::read_to_string(copy.game_dir().join("config/test.toml")).unwrap(),
+            "x=1"
+        );
     }
 }

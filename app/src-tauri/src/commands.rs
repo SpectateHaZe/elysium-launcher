@@ -1947,9 +1947,10 @@ pub async fn export_pack(state: State<'_, AppState>, id: String, path: PathBuf) 
     let inst = state.instances.get(&id).map_err(err)?;
     tokio::task::spawn_blocking(move || {
         match path.extension().and_then(|e| e.to_str()) {
+            Some(e) if e.eq_ignore_ascii_case("elysium") => modpack::export_elysium(&inst, &path),
             Some(e) if e.eq_ignore_ascii_case("zip") => modpack::export_curseforge(&inst, &path),
             Some(e) if e.eq_ignore_ascii_case("mrpack") => modpack::export_mrpack(&inst, &path),
-            _ => return Err("Save as .zip or .mrpack".to_string()),
+            _ => return Err("Save as .elysium, .zip or .mrpack".to_string()),
         }
         .map_err(err)?;
         Ok(std::fs::metadata(path).map_err(err)?.len())

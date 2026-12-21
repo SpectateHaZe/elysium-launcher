@@ -104,7 +104,7 @@ export async function finishPackImport(r: PackImport, title: string) {
 /** Imports a .mrpack or CurseForge export zip, from a picker when no path is given. Throws if starting fails. */
 export async function importPackFile(path?: string) {
   if (!path) {
-    const picked = await openDialog({ title: "Import a modpack", multiple: false, filters: [{ name: "Modpacks", extensions: ["mrpack", "zip"] }] });
+    const picked = await openDialog({ title: "Import a modpack", multiple: false, filters: [{ name: "Modpacks", extensions: ["elysium", "mrpack", "zip"] }] });
     if (typeof picked !== "string") return false;
     path = picked;
   }

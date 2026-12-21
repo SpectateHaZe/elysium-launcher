@@ -61,7 +61,7 @@
     out.push(
       { id: "act:new", label: "New instance", detail: "Create a Minecraft instance", icon: "add", keywords: "create version fabric forge neoforge", run: () => (app.dialog = "new-instance") },
       { id: "act:coop", label: "Co-op building", detail: "Host or join a live modpack build", icon: "groups", keywords: "coop share code collaborate mods config", run: () => (app.dialog = "coop") },
-      { id: "act:import", label: "Import instance or modpack", detail: "Prism, MultiMC, CurseForge, .mrpack, share code", icon: "move_to_inbox", keywords: "join share code zip", run: () => (app.dialog = "import") },
+      { id: "act:import", label: "Import instance or modpack", detail: "Prism, MultiMC, CurseForge, .elysium, .mrpack, share code", icon: "move_to_inbox", keywords: "join share code zip", run: () => (app.dialog = "import") },
       { id: "nav:home", label: "Go to Home", icon: "home", run: () => (app.route = { name: "home" }) },
       { id: "nav:discover", label: "Go to Discover", detail: "Browse Modrinth & CurseForge", icon: "explore", keywords: "mods modpacks shaders resourcepacks", run: () => (app.route = { name: "discover" }) },
       { id: "nav:accounts", label: "Go to Accounts", icon: "account_circle", keywords: "microsoft skin offline", run: () => (app.route = { name: "accounts" }) },
