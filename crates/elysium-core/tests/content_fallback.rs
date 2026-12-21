@@ -131,7 +131,8 @@ async fn curseforge_blocked_files_fall_back_to_modrinth_then_manual() {
     assert_eq!(index.entries[0].source, Some(Source::CurseForge));
     assert_eq!(index.entries[0].project_id.as_deref(), Some("100"));
 
-    // 2. Library is nowhere else: the player gets a manual download for the right page.
+    // 2. Library is nowhere else: the player gets a manual download for the right page
+    //    and it is persisted on the instance for later pickup.
     assert_eq!(report.manual.len(), 1);
     let m = &report.manual[0];
     assert_eq!(m.title, "Library");
@@ -140,4 +141,132 @@ async fn curseforge_blocked_files_fall_back_to_modrinth_then_manual() {
         "https://www.curseforge.com/minecraft/mc-mods/library/download/2001"
     );
     assert_eq!(m.entry.file, "mods/library.jar");
+    assert_eq!(
+        elysium_core::content::install::pending_manual_count(&inst),
+        1
+    );
+}
+
+#[tokio::test]
+async fn curseforge_blocked_file_with_different_hash_falls_back_by_modrinth_slug() {
+    let server = MockServer::start().await;
+    let base = server.uri();
+    let mr_jar = b"modrinth build of insight chests 1.0.5";
+    let mr_sha1 = sha1_hex(mr_jar);
+
+    // CurseForge returns a blocked file with a DIFFERENT SHA-1 than Modrinth's build.
+    Mock::given(method("GET"))
+        .and(path("/v1/mods/300/files"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [
+            {
+                "id": 3001,
+                "modId": 300,
+                "displayName": "InSight Chests 1.0.5",
+                "fileName": "insight-chests-neoforge-1.21.1-1.0.5.jar",
+                "releaseType": 1,
+                "fileDate": "2026-10-01T00:00:00Z",
+                "fileLength": 999,
+                "downloadUrl": null,
+                "gameVersions": ["1.21.1", "NeoForge"],
+                "hashes": [{"value": UNKNOWN_SHA1, "algo": 1}],
+                "dependencies": []
+            }
+        ]})))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/mods/300"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            json!({"data": {"id": 300, "name": "InSight Chests", "slug": "insight-chests", "classId": 6}}),
+        ))
+        .mount(&server)
+        .await;
+
+    // Hash lookup misses on Modrinth.
+    Mock::given(method("POST"))
+        .and(path("/modrinth/version_files"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .mount(&server)
+        .await;
+    // Slug lookup finds the Modrinth project + matching 1.21.1 NeoForge 1.0.5 version!
+    Mock::given(method("GET"))
+        .and(path("/modrinth/project/insight-chests"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "olojnJoD",
+            "slug": "insight-chests",
+            "title": "InSight Chests",
+            "project_type": "mod"
+        })))
+        .mount(&server)
+        .await;
+    let cdn_url = format!("{base}/cdn/insight-chests.jar");
+    Mock::given(method("GET"))
+        .and(path("/modrinth/project/olojnJoD/version"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+            "id": "vtm7iBZC",
+            "project_id": "olojnJoD",
+            "name": "InSight Chests 1.0.5",
+            "version_number": "insightchests-1.21.1-1.0.5",
+            "game_versions": ["1.21.1"],
+            "loaders": ["neoforge"],
+            "version_type": "release",
+            "date_published": "2026-10-01T00:00:00Z",
+            "files": [{
+                "url": cdn_url,
+                "filename": "insight-chests-neoforge-1.21.1-1.0.5.jar",
+                "primary": true,
+                "size": mr_jar.len(),
+                "hashes": {"sha1": mr_sha1}
+            }],
+            "dependencies": []
+        }])))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/cdn/insight-chests.jar"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(mr_jar))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let http = Http::new().unwrap();
+    let service = ContentService::with_clients(
+        http.clone(),
+        Modrinth::with_base(http.clone(), &format!("{base}/modrinth")),
+        CurseForge::with_base(http, &base, "test-key"),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let inst = InstanceManager::new(dir.path())
+        .create_with(
+            "NeoForge pack",
+            "1.21.1",
+            ModLoader::NeoForge,
+            Some("21.1.200".into()),
+        )
+        .unwrap();
+
+    let report = service
+        .install(
+            &inst,
+            Source::CurseForge,
+            "300",
+            None,
+            ContentKind::Mod,
+            None,
+            Arc::new(Progress::new()),
+        )
+        .await
+        .unwrap();
+
+    assert!(report.manual.is_empty());
+    assert_eq!(report.via_modrinth, ["InSight Chests"]);
+    assert_eq!(
+        std::fs::read(inst.game_dir().join("mods/insight-chests-neoforge-1.21.1-1.0.5.jar"))
+            .unwrap(),
+        mr_jar
+    );
+    assert_eq!(
+        elysium_core::content::install::pending_manual_count(&inst),
+        0
+    );
 }

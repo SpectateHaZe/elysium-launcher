@@ -340,6 +340,16 @@
             </div>
           {:else if status}
             <p class="subhead" class:error={phase === "failed" || phase === "crashed"}>{status}</p>
+          {:else if inst.pending_manual > 0}
+            <div class="diagnosis" role="status">
+              <p class="title-m">{inst.pending_manual} CurseForge {inst.pending_manual === 1 ? "mod needs" : "mods need"} a browser download</p>
+              <p class="body-m">These authors disabled third-party downloads. Open them in one click and Elysium will install them from your Downloads folder.</p>
+              <div class="fixes">
+                <button class="btn tonal state" onclick={() => app.openPendingManual(inst.id)}>
+                  <span class="icon">download</span>Download missing {inst.pending_manual === 1 ? "mod" : "mods"}
+                </button>
+              </div>
+            </div>
           {:else}
             <p class="subhead">{summary(inst)}</p>
           {/if}

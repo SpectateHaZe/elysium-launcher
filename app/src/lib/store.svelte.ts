@@ -249,6 +249,20 @@ class AppState {
     }
   }
 
+  async openPendingManual(instanceId: string) {
+    try {
+      const items = await api.manualList(instanceId);
+      if (!items.length) {
+        await this.refreshInstances();
+        this.toast("All missing files are already installed");
+        return;
+      }
+      this.manual = { instanceId, items };
+    } catch (e) {
+      this.toast(errorText(e));
+    }
+  }
+
   async dismissJob(id: number) {
     await api.jobDismiss(id);
     this.jobs = this.jobs.filter((j) => j.id !== id);

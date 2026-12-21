@@ -178,6 +178,8 @@ pub struct InstanceView {
     pub coop_guest: bool,
     /// Pinned/favorite instances stay at the top of the library.
     pub pinned: bool,
+    /// CurseForge files still waiting for manual download on this instance.
+    pub pending_manual: usize,
 }
 
 impl From<Instance> for InstanceView {
@@ -187,6 +189,7 @@ impl From<Instance> for InstanceView {
         let coop_host = elysium_core::sync::is_coop_host(&i);
         let coop_guest = elysium_core::sync::is_coop_guest(&i);
         let linked_launcher = elysium_core::instance::linked_home(&i.config).map(|h| h.launcher);
+        let pending_manual = content_install::pending_manual_count(&i);
         let icon_version = icon
             .as_ref()
             .and_then(|p| std::fs::metadata(p).ok()?.modified().ok())
@@ -212,6 +215,7 @@ impl From<Instance> for InstanceView {
             coop_host,
             coop_guest,
             pinned: i.config.pinned,
+            pending_manual,
         }
     }
 }
@@ -2032,27 +2036,74 @@ pub fn worlds(state: State<'_, AppState>, id: String) -> CmdResult<Vec<String>> 
 #[derive(Debug, Serialize)]
 pub struct ManualCheck {
     pub found: Vec<String>,
+    pub found_files: Vec<String>,
     pub downloads_dir: Option<PathBuf>,
 }
 
-/// Looks in the Downloads folder for files the player was asked to download by hand.
+/// Looks in the Downloads folder (and an optional custom folder) for files the player was
+/// asked to download by hand.
 #[tauri::command]
 pub fn manual_check(
     state: State<'_, AppState>,
     id: String,
     items: Vec<ManualDownload>,
+    extra_dir: Option<PathBuf>,
 ) -> CmdResult<ManualCheck> {
     let inst = state.instances.get(&id).map_err(err)?;
-    let Some(dir) = dirs::download_dir() else {
+    let default_dir = dirs::download_dir();
+    let mut scan_dirs = Vec::new();
+    if let Some(ref d) = default_dir {
+        scan_dirs.push(d.clone());
+    }
+    if let Some(ref extra) = extra_dir
+        && extra.is_dir()
+        && !scan_dirs.contains(extra)
+    {
+        scan_dirs.push(extra.clone());
+    }
+    if scan_dirs.is_empty() {
         return Ok(ManualCheck {
             found: Vec::new(),
+            found_files: Vec::new(),
             downloads_dir: None,
         });
-    };
-    let found = content_install::collect_manual(&inst, &items, &dir).map_err(err)?;
+    }
+    let report = content_install::collect_manual_in(&inst, &items, &scan_dirs, &[]).map_err(err)?;
     Ok(ManualCheck {
-        found,
-        downloads_dir: Some(dir),
+        found: report.found_titles,
+        found_files: report.found_files,
+        downloads_dir: extra_dir.or(default_dir),
+    })
+}
+
+/// Persisted list of CurseForge manual downloads still missing from an instance.
+#[tauri::command]
+pub fn manual_list(state: State<'_, AppState>, id: String) -> CmdResult<Vec<ManualDownload>> {
+    let inst = state.instances.get(&id).map_err(err)?;
+    content_install::load_pending_manual(&inst).map_err(err)
+}
+
+/// Dismisses the pending manual downloads reminder on an instance.
+#[tauri::command]
+pub fn manual_clear(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    let inst = state.instances.get(&id).map_err(err)?;
+    content_install::clear_pending_manual(&inst).map_err(err)
+}
+
+/// Matches explicitly picked or dropped files against pending manual downloads.
+#[tauri::command]
+pub fn manual_import_files(
+    state: State<'_, AppState>,
+    id: String,
+    items: Vec<ManualDownload>,
+    paths: Vec<PathBuf>,
+) -> CmdResult<ManualCheck> {
+    let inst = state.instances.get(&id).map_err(err)?;
+    let report = content_install::collect_manual_in(&inst, &items, &[], &paths).map_err(err)?;
+    Ok(ManualCheck {
+        found: report.found_titles,
+        found_files: report.found_files,
+        downloads_dir: dirs::download_dir(),
     })
 }
 

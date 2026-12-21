@@ -119,6 +119,8 @@ export interface Instance {
   coop_guest: boolean;
   /** Pinned/favorite instances stay at the top of the library. */
   pinned: boolean;
+  /** CurseForge files still waiting for manual download on this instance. */
+  pending_manual: number;
 }
 
 export interface CoopPermissions {
@@ -557,8 +559,12 @@ export const api = {
   contentRemove: (id: string, file: string) => invoke<void>("content_remove", { id, file }),
   contentUpdates: (id: string) => invoke<ContentUpdate[]>("content_updates", { id }),
   worlds: (id: string) => invoke<string[]>("worlds", { id }),
-  manualCheck: (id: string, items: ManualDownload[]) =>
-    invoke<{ found: string[]; downloads_dir: string | null }>("manual_check", { id, items }),
+  manualCheck: (id: string, items: ManualDownload[], extraDir: string | null = null) =>
+    invoke<{ found: string[]; found_files: string[]; downloads_dir: string | null }>("manual_check", { id, items, extraDir }),
+  manualList: (id: string) => invoke<ManualDownload[]>("manual_list", { id }),
+  manualClear: (id: string) => invoke<void>("manual_clear", { id }),
+  manualImportFiles: (id: string, items: ManualDownload[], paths: string[]) =>
+    invoke<{ found: string[]; found_files: string[]; downloads_dir: string | null }>("manual_import_files", { id, items, paths }),
   openUrl: (url: string) => invoke<void>("open_url", { url }),
   jobs: () => invoke<Job[]>("jobs"),
   jobCancel: (id: number) => invoke<void>("job_cancel", { id }),

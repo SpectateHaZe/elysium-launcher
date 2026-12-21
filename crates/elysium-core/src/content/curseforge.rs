@@ -391,12 +391,26 @@ impl CurseForge {
         Ok(d.data)
     }
 
+    pub async fn file(&self, mod_id: u64, file_id: u64) -> Result<CfFile> {
+        let d: Data<CfFile> = self
+            .send(
+                self.http
+                    .client()
+                    .get(format!("{}/v1/mods/{mod_id}/files/{file_id}", self.base)),
+            )
+            .await?;
+        Ok(d.data)
+    }
+
     pub async fn files_by_id(&self, ids: &[u64]) -> Result<Vec<CfFile>> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
+        let mut unique: Vec<u64> = ids.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
         let mut out = Vec::new();
-        for chunk in ids.chunks(250) {
+        for chunk in unique.chunks(250) {
             let d: Data<Vec<CfFile>> = self
                 .send(
                     self.http
@@ -432,6 +446,22 @@ pub fn manual_download_url(kind: ContentKind, slug: &str, file_id: &str) -> Stri
         "https://www.curseforge.com/minecraft/{}/{slug}/download/{file_id}",
         site_segment(kind)
     )
+}
+
+/// Website page for a manual download, falling back to the numeric project URL if the
+/// slug isn't known (so we never produce a broken `//download/` link).
+pub fn manual_download_url_for(
+    kind: ContentKind,
+    mod_id: u64,
+    slug: &str,
+    file_id: &str,
+) -> String {
+    let slug = slug.trim();
+    if slug.is_empty() {
+        format!("https://www.curseforge.com/projects/{mod_id}/files/{file_id}")
+    } else {
+        manual_download_url(kind, slug, file_id)
+    }
 }
 
 #[cfg(test)]

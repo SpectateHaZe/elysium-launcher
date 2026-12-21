@@ -482,6 +482,21 @@
     </div>
   {/if}
 
+  {#if inst && inst.pending_manual > 0}
+    <div class="coop-bar offline group">
+      <span class="coop-info">
+        <span class="live-dot amber" aria-hidden="true"></span>
+        <span class="label-l">{inst.pending_manual} CurseForge {inst.pending_manual === 1 ? "file" : "files"} still missing</span>
+        <span class="body-s muted">Blocked from direct download by their authors. Open them in your browser and Elysium installs them automatically.</span>
+      </span>
+      <div class="coop-actions">
+        <button class="btn tonal state" onclick={() => app.openPendingManual(id)}>
+          <span class="icon">download</span>Download missing
+        </button>
+      </div>
+    </div>
+  {/if}
+
   <div class="controls">
     <div class="segmented" role="group" aria-label="Content type">
       {#each contentTabs as t (t)}

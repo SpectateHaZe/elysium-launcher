@@ -361,15 +361,19 @@ impl ContentService {
             .and_then(Value::as_str)
             .unwrap_or("overrides")
             .to_owned();
-        let file_ids: Vec<u64> = manifest
-            .get("files")
-            .and_then(Value::as_array)
-            .map(|fs| {
-                fs.iter()
-                    .filter_map(|f| f.get("fileID")?.as_u64())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut manifest_files: Vec<(u64, u64)> = Vec::new();
+        let mut seen_fids = std::collections::HashSet::new();
+        if let Some(fs) = manifest.get("files").and_then(Value::as_array) {
+            for f in fs {
+                if let Some(fid) = f.get("fileID").and_then(Value::as_u64)
+                    && seen_fids.insert(fid)
+                {
+                    let pid = f.get("projectID").and_then(Value::as_u64).unwrap_or(0);
+                    manifest_files.push((pid, fid));
+                }
+            }
+        }
+        let file_ids: Vec<u64> = manifest_files.iter().map(|&(_, fid)| fid).collect();
 
         let instance = instances.create_with(&name, mc, loader, loader_version)?;
         let instance = instances.update(&instance.id, |c| {
@@ -383,8 +387,31 @@ impl ContentService {
 
         let result: Result<Vec<ManualDownload>> = async {
             progress.set_stage("Looking up pack files", 0);
-            let files = cf.files_by_id(&file_ids).await?;
-            let mod_ids: Vec<u64> = files.iter().map(|f| f.mod_id).collect();
+            let mut files = cf.files_by_id(&file_ids).await?;
+            let mut returned: std::collections::HashSet<u64> =
+                files.iter().map(|f| f.id).collect();
+            // If batch /v1/mods/files omitted any entry, try fetching it individually.
+            let mut unresolved_manifest: Vec<(u64, u64)> = Vec::new();
+            for &(pid, fid) in &manifest_files {
+                if returned.contains(&fid) {
+                    continue;
+                }
+                if pid > 0
+                    && let Ok(single) = cf.file(pid, fid).await
+                {
+                    returned.insert(single.id);
+                    files.push(single);
+                } else {
+                    unresolved_manifest.push((pid, fid));
+                }
+            }
+
+            let mut mod_ids: Vec<u64> = files.iter().map(|f| f.mod_id).collect();
+            for &(pid, _) in &unresolved_manifest {
+                if pid > 0 {
+                    mod_ids.push(pid);
+                }
+            }
             let mods: HashMap<u64, curseforge::CfMod> = cf
                 .mods(&mod_ids)
                 .await?
@@ -404,6 +431,38 @@ impl ContentService {
                     .await
                     .unwrap_or_default()
             };
+
+            // Pre-collect local search roots once if any file is still blocked after Modrinth hash lookup.
+            let has_unresolved = files.iter().any(|f| {
+                f.download_url.is_none()
+                    && !f
+                        .sha1()
+                        .is_some_and(|s| mirrors.contains_key(&s.to_ascii_lowercase()))
+            });
+            let local_roots: Vec<std::path::PathBuf> = if has_unresolved {
+                let mut roots = Vec::new();
+                if let Some(dl) = dirs::download_dir()
+                    && dl.is_dir()
+                {
+                    roots.push(dl);
+                }
+                if let Ok(existing) = instances.list() {
+                    for inst in existing {
+                        if inst.id != instance.id {
+                            roots.push(inst.game_dir());
+                        }
+                    }
+                }
+                for foreign in crate::import::scan() {
+                    if foreign.game_dir.is_dir() {
+                        roots.push(foreign.game_dir);
+                    }
+                }
+                roots
+            } else {
+                Vec::new()
+            };
+
             let mut tasks = Vec::new();
             let mut entries = Vec::new();
             let mut manual = Vec::new();
@@ -418,49 +477,107 @@ impl ContentService {
                     kind.folder()
                 };
                 let rel = format!("{folder}/{}", f.file_name);
+                let title = m.map_or_else(|| f.display_name.clone(), |m| m.name.clone());
                 let mut entry = ContentEntry {
                     file: rel.clone(),
                     kind,
                     source: Some(Source::CurseForge),
                     project_id: Some(f.mod_id.to_string()),
                     version_id: Some(f.id.to_string()),
-                    title: m.map_or_else(|| f.display_name.clone(), |m| m.name.clone()),
+                    title: title.clone(),
                     version_number: Some(f.display_name.clone()),
                     sha1: f.sha1().map(str::to_owned),
                     url: f.download_url.clone(),
                     icon_url: m.and_then(|m| m.hit().icon_url),
                 };
-                let url = match &f.download_url {
-                    Some(u) => Some(u.clone()),
-                    None => f.sha1().and_then(|sha1| {
-                        let lower = sha1.to_ascii_lowercase();
-                        mirrors
-                            .get(&lower)?
-                            .files
-                            .iter()
-                            .find(|mf| {
-                                mf.sha1
-                                    .as_deref()
-                                    .is_some_and(|s| s.eq_ignore_ascii_case(&lower))
-                            })
-                            .and_then(|mf| mf.url.clone())
-                    }),
-                };
-                match url {
-                    Some(url) => {
+
+                // 1. Direct CurseForge URL or exact SHA-1 match on Modrinth.
+                let mut resolved: Option<(String, Option<String>, Option<u64>)> =
+                    match &f.download_url {
+                        Some(u) => Some((u.clone(), entry.sha1.clone(), f.file_length)),
+                        None => f.sha1().and_then(|sha1| {
+                            let lower = sha1.to_ascii_lowercase();
+                            mirrors
+                                .get(&lower)?
+                                .files
+                                .iter()
+                                .find(|mf| {
+                                    mf.sha1
+                                        .as_deref()
+                                        .is_some_and(|s| s.eq_ignore_ascii_case(&lower))
+                                })
+                                .and_then(|mf| {
+                                    Some((mf.url.clone()?, entry.sha1.clone(), f.file_length))
+                                })
+                        }),
+                    };
+
+                // 2. Already on this PC (Downloads / other Elysium instances / foreign launchers) with exact SHA-1.
+                if resolved.is_none()
+                    && let Some(sha1) = f.sha1()
+                {
+                    let mut search_dirs: Vec<std::path::PathBuf> = Vec::new();
+                    for r in &local_roots {
+                        let sub = r.join(folder);
+                        if sub.is_dir() {
+                            search_dirs.push(sub);
+                        } else if r.is_dir() {
+                            search_dirs.push(r.clone());
+                        }
+                    }
+                    if let Some(local_hit) =
+                        super::install::find_local_by_sha1(sha1, f.file_length, &search_dirs)
+                    {
+                        let dest = safe_join(&instance.game_dir(), &rel)?;
+                        if let Some(parent) = dest.parent() {
+                            std::fs::create_dir_all(parent).at(parent)?;
+                        }
+                        if std::fs::copy(&local_hit, &dest).is_ok() {
+                            entries.push(entry);
+                            continue;
+                        }
+                    }
+                }
+
+                // 3. Modrinth slug + filename/version fallback (when the author published a
+                //    different jar build to Modrinth vs CurseForge).
+                if resolved.is_none()
+                    && let Some(slug) = m.map(|m| m.slug.as_str()).filter(|s| !s.is_empty())
+                {
+                    progress.set_stage(format!("Checking Modrinth for {title}"), 0);
+                    if let Some(matched) = self
+                        .modrinth_slug_fallback(
+                            slug,
+                            &title,
+                            &f.file_name,
+                            &f.display_name,
+                            kind,
+                            mc,
+                            loader,
+                        )
+                        .await
+                    {
+                        resolved = Some((matched.url, matched.sha1, matched.size));
+                    }
+                }
+
+                match resolved {
+                    Some((url, dl_sha1, dl_size)) => {
                         entry.url = Some(url.clone());
+                        entry.sha1 = dl_sha1.clone();
                         tasks.push(
                             DownloadTask::new(&url, safe_join(&instance.game_dir(), &rel)?)
-                                .sha1(entry.sha1.clone())
-                                .size(f.file_length),
+                                .sha1(dl_sha1)
+                                .size(dl_size),
                         );
                         entries.push(entry);
                     }
                     None => manual.push(ManualDownload {
                         title: entry.title.clone(),
                         file_name: f.file_name.clone(),
-                        page_url: curseforge::manual_download_url(
+                        page_url: curseforge::manual_download_url_for(
                             kind,
+                            f.mod_id,
                             m.map_or("", |m| m.slug.as_str()),
                             &f.id.to_string(),
                         ),
@@ -470,12 +587,57 @@ impl ContentService {
                     }),
                 }
             }
+
+            // Any manifest entry that CurseForge didn't return at all becomes a manual link
+            // instead of disappearing silently.
+            for (pid, fid) in unresolved_manifest {
+                let m = mods.get(&pid);
+                let kind = m
+                    .and_then(|m| m.class_id)
+                    .map_or(ContentKind::Mod, curseforge::kind_of);
+                let folder = if kind == ContentKind::Modpack {
+                    "mods"
+                } else {
+                    kind.folder()
+                };
+                let file_name = format!("curseforge-{pid}-{fid}.jar");
+                let title = m.map_or_else(|| format!("CurseForge mod #{pid}"), |m| m.name.clone());
+                let entry = ContentEntry {
+                    file: format!("{folder}/{file_name}"),
+                    kind,
+                    source: Some(Source::CurseForge),
+                    project_id: (pid > 0).then(|| pid.to_string()),
+                    version_id: Some(fid.to_string()),
+                    title: title.clone(),
+                    version_number: None,
+                    sha1: None,
+                    url: None,
+                    icon_url: m.and_then(|m| m.hit().icon_url),
+                };
+                manual.push(ManualDownload {
+                    title,
+                    file_name,
+                    page_url: curseforge::manual_download_url_for(
+                        kind,
+                        pid,
+                        m.map_or("", |m| m.slug.as_str()),
+                        &fid.to_string(),
+                    ),
+                    sha1: None,
+                    size: None,
+                    entry,
+                });
+            }
+
             progress.set_stage(format!("Downloading {name}"), 0);
             self.http_client()
                 .download_all(tasks, concurrency, Verify::Hash, Arc::clone(&progress))
                 .await?;
             extract_overrides(&mut archive, pack, &overrides, &instance.game_dir())?;
             ContentIndex { entries }.save(&instance)?;
+            if !manual.is_empty() {
+                super::install::merge_pending_manual(&instance, &manual)?;
+            }
             Ok(manual)
         }
         .await;

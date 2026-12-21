@@ -26,6 +26,7 @@ use crate::java::safe_join;
 use crate::progress::Progress;
 
 const INDEX_FILE: &str = "content.json";
+const PENDING_MANUAL_FILE: &str = "pending_manual.json";
 const DISABLED: &str = ".disabled";
 
 /// Serialises `content.json` read-modify-write cycles so concurrent installs/updates
@@ -86,6 +87,22 @@ pub struct ManualDownload {
     pub entry: ContentEntry,
 }
 
+/// Result of scanning folders or picked files for pending manual downloads.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ManualCollectReport {
+    pub found_titles: Vec<String>,
+    pub found_files: Vec<String>,
+    pub remaining: Vec<ManualDownload>,
+}
+
+/// A Modrinth file that legitimately substitutes for a blocked CurseForge download.
+#[derive(Debug, Clone)]
+pub struct ModrinthMatch {
+    pub url: String,
+    pub sha1: Option<String>,
+    pub filename: String,
+    pub size: Option<u64>,
+}
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct InstallReport {
     pub installed: Vec<ContentEntry>,
@@ -344,27 +361,44 @@ impl ContentService {
             };
 
             progress.set_stage(format!("Downloading {title}"), file.size.unwrap_or(0));
-            let url = match &file.url {
-                Some(u) => Some(u.clone()),
+            let resolved: Option<(String, Option<String>, Option<u64>)> = match &file.url {
+                Some(u) => Some((u.clone(), file.sha1.clone(), file.size)),
                 None => {
-                    let alt = self.modrinth_mirror(file.sha1.as_deref()).await;
-                    if alt.is_some() {
+                    if let Some(alt) = self.modrinth_mirror(file.sha1.as_deref()).await {
                         report.via_modrinth.push(title.clone());
+                        Some((alt, file.sha1.clone(), file.size))
+                    } else if let Some(d) = details.as_ref()
+                        && let Some(m) = self
+                            .modrinth_slug_fallback(
+                                &d.hit.slug,
+                                &title,
+                                &file.filename,
+                                &version.name,
+                                entry.kind,
+                                &instance.config.game_version,
+                                instance.config.loader,
+                            )
+                            .await
+                    {
+                        report.via_modrinth.push(title.clone());
+                        Some((m.url, m.sha1, m.size))
+                    } else {
+                        None
                     }
-                    alt
                 }
             };
-            match url {
-                Some(url) => {
+            match resolved {
+                Some((url, dl_sha1, dl_size)) => {
                     let dest = instance.game_dir().join(&rel);
                     let task = DownloadTask::new(&url, &dest)
-                        .sha1(file.sha1.clone())
-                        .size(file.size);
+                        .sha1(dl_sha1.clone())
+                        .size(dl_size);
                     self.http
                         .download_all(vec![task], 1, Verify::Hash, Arc::clone(&progress))
                         .await?;
                     let mut entry = entry;
                     entry.url = Some(url);
+                    entry.sha1 = dl_sha1;
                     {
                         let _guard = INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                         let mut index = ContentIndex::load(instance)?;
@@ -392,11 +426,17 @@ impl ContentService {
                 None => {
                     let slug = details
                         .as_ref()
-                        .map_or_else(|| pid.clone(), |d| d.hit.slug.clone());
+                        .map_or("", |d| d.hit.slug.as_str());
+                    let mod_id_num = pid.parse::<u64>().unwrap_or(0);
                     report.manual.push(ManualDownload {
                         title: title.clone(),
                         file_name: file.filename.clone(),
-                        page_url: curseforge::manual_download_url(entry.kind, &slug, &version.id),
+                        page_url: curseforge::manual_download_url_for(
+                            entry.kind,
+                            mod_id_num,
+                            slug,
+                            &version.id,
+                        ),
                         sha1: file.sha1.clone(),
                         size: file.size,
                         entry,
@@ -415,6 +455,9 @@ impl ContentService {
                 }
             }
         }
+        if !report.manual.is_empty() {
+            let _ = merge_pending_manual(instance, &report.manual);
+        }
         Ok(report)
     }
 
@@ -432,6 +475,88 @@ impl ContentService {
             .iter()
             .find(|f| f.sha1.as_deref().map(str::to_lowercase).as_deref() == Some(sha1.as_str()))
             .and_then(|f| f.url.clone())
+    }
+
+    /// Second-stage Modrinth fallback when a CurseForge mod is published on Modrinth
+    /// under the same slug, but its jar has a different SHA-1 (e.g. separate CF/Modrinth
+    /// build metadata). Matches only on high-confidence filename or title + version match.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn modrinth_slug_fallback(
+        &self,
+        slug: &str,
+        title: &str,
+        cf_file_name: &str,
+        cf_display_name: &str,
+        kind: ContentKind,
+        game_version: &str,
+        loader: ModLoader,
+    ) -> Option<ModrinthMatch> {
+        let slug = slug.trim();
+        if slug.is_empty() || kind == ContentKind::Modpack {
+            return None;
+        }
+        let project = self.modrinth.project(slug).await.ok()?;
+        if project.hit.kind != kind {
+            return None;
+        }
+        let versions = self
+            .modrinth
+            .versions(&project.hit.id, kind, Some(game_version), Some(loader))
+            .await
+            .ok()?;
+        if versions.is_empty() {
+            return None;
+        }
+
+        // Tier 1: exact normalized filename match on a compatible version.
+        let want_file = normalize_file_name(cf_file_name);
+        if !want_file.is_empty() {
+            for v in &versions {
+                if let Some(f) = v.primary_file()
+                    && let Some(url) = f.url.as_ref()
+                    && normalize_file_name(&f.filename) == want_file
+                {
+                    return Some(ModrinthMatch {
+                        url: url.clone(),
+                        sha1: f.sha1.clone(),
+                        filename: f.filename.clone(),
+                        size: f.size,
+                    });
+                }
+            }
+        }
+
+        // Tier 2: exact project title match + matching mod version token.
+        let same_title = normalize_title(&project.hit.title) == normalize_title(title)
+            && !normalize_title(title).is_empty();
+        if !same_title {
+            return None;
+        }
+        let tokens = extract_version_tokens(cf_file_name, cf_display_name, game_version);
+        if tokens.is_empty() {
+            return None;
+        }
+        let matching: Vec<ProjectVersion> = versions
+            .into_iter()
+            .filter(|v| {
+                let fname = v
+                    .primary_file()
+                    .map(|f| f.filename.as_str())
+                    .unwrap_or_default();
+                tokens.iter().any(|tok| {
+                    contains_version_token(&v.version_number, tok)
+                        || contains_version_token(fname, tok)
+                })
+            })
+            .collect();
+        let best = best_version(&matching)?;
+        let f = best.primary_file()?;
+        Some(ModrinthMatch {
+            url: f.url.clone()?,
+            sha1: f.sha1.clone(),
+            filename: f.filename.clone(),
+            size: f.size,
+        })
     }
 
     /// Newer versions (from Modrinth, plus CurseForge for CurseForge-tracked content)
@@ -769,6 +894,236 @@ pub fn remove(instance: &Instance, rel: &str) -> Result<()> {
     index.save(instance)
 }
 
+/// Normalizes a content filename so `+` / `%20` / case differences between CurseForge
+/// metadata and browser downloads still match.
+pub(crate) fn normalize_file_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let bytes = name.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(v) = u8::from_str_radix(hex, 16)
+        {
+            out.push((v as char).to_ascii_lowercase());
+            i += 3;
+            continue;
+        }
+        let ch = bytes[i] as char;
+        if ch == '+' {
+            out.push(' ');
+        } else {
+            out.push(ch.to_ascii_lowercase());
+        }
+        i += 1;
+    }
+    out.trim().to_owned()
+}
+
+fn normalize_title(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Extracts dot-separated version tokens (e.g. `1.0.5`, `2.3.1-beta.1`) from a CurseForge
+/// filename or display name, excluding the Minecraft version itself.
+fn extract_version_tokens(file_name: &str, display_name: &str, game_version: &str) -> Vec<String> {
+    let gv_short = game_version
+        .rsplit_once('.')
+        .map(|(a, _)| a)
+        .unwrap_or(game_version);
+    let mut out = Vec::new();
+    for raw in [file_name, display_name] {
+        let stripped = raw
+            .trim_end_matches(".jar")
+            .trim_end_matches(".zip")
+            .trim_end_matches(".mrpack");
+        for part in stripped.split(|c: char| !c.is_ascii_alphanumeric() && c != '.') {
+            let trimmed = part.trim_start_matches(['v', 'V']);
+            if !trimmed.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            if !trimmed.contains('.') {
+                continue;
+            }
+            if trimmed == game_version || trimmed == gv_short {
+                continue;
+            }
+            if !out.iter().any(|x: &String| x.eq_ignore_ascii_case(trimmed)) {
+                out.push(trimmed.to_ascii_lowercase());
+            }
+        }
+    }
+    out
+}
+
+/// Checks whether `haystack` contains `token` as a bounded version token (so `1.0.5`
+/// matches `foo-1.0.5.jar` and `foo-1.0.5+mc1.21.1`, not `1.0.50`).
+fn contains_version_token(haystack: &str, token: &str) -> bool {
+    let hay = haystack.to_ascii_lowercase();
+    let tok = token.to_ascii_lowercase();
+    if tok.is_empty() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(pos) = hay[start..].find(&tok) {
+        let abs = start + pos;
+        let before = hay[..abs].chars().next_back();
+        let after = hay[abs + tok.len()..].chars().next();
+        let before_ok = before.is_none_or(|c| !c.is_ascii_digit() && c != '.');
+        let after_ok = after.is_none_or(|c| !c.is_ascii_digit() && c != '.');
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+fn is_temp_download(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    [".crdownload", ".part", ".tmp", ".opdownload", ".download"]
+        .iter()
+        .any(|ext| name.ends_with(ext))
+}
+
+fn is_transient_lock(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(err.raw_os_error(), Some(32 | 33)) {
+        return true;
+    }
+    false
+}
+
+/// Searches local folders (other instances, Downloads, foreign launchers) for an already
+/// downloaded file with the exact expected SHA-1 (size-prefiltered when size is known).
+pub fn find_local_by_sha1(
+    sha1: &str,
+    expected_size: Option<u64>,
+    dirs: &[PathBuf],
+) -> Option<PathBuf> {
+    for dir in dirs {
+        let Ok(read) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in read.flatten() {
+            let path = entry.path();
+            if is_temp_download(&path) {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            if let Some(sz) = expected_size
+                && meta.len() != sz
+            {
+                continue;
+            }
+            if fsutil::sha1_file(&path).is_ok_and(|h| h.eq_ignore_ascii_case(sha1)) {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+fn pending_file_exists(instance: &Instance, item: &ManualDownload) -> bool {
+    let Ok(dest) = safe_join(&instance.game_dir(), &item.entry.file) else {
+        return false;
+    };
+    if dest.exists() {
+        return true;
+    }
+    let disabled = instance
+        .game_dir()
+        .join(format!("{}{DISABLED}", item.entry.file));
+    disabled.exists()
+}
+
+fn write_pending_locked(instance: &Instance, items: &[ManualDownload]) -> Result<()> {
+    let path = instance.dir.join(PENDING_MANUAL_FILE);
+    if items.is_empty() {
+        if path.exists() {
+            let _ = std::fs::remove_file(&path);
+        }
+        return Ok(());
+    }
+    fsutil::write_json_atomic(&path, &items)
+}
+
+/// Pending CurseForge manual downloads persisted on `instance`, pruning any that are
+/// already installed on disk.
+pub fn load_pending_manual(instance: &Instance) -> Result<Vec<ManualDownload>> {
+    let _guard = INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let path = instance.dir.join(PENDING_MANUAL_FILE);
+    let stored: Vec<ManualDownload> = fsutil::read_json(&path)?.unwrap_or_default();
+    if stored.is_empty() {
+        return Ok(Vec::new());
+    }
+    let orig_len = stored.len();
+    let remaining: Vec<ManualDownload> = stored
+        .into_iter()
+        .filter(|item| !pending_file_exists(instance, item))
+        .collect();
+    if remaining.len() != orig_len {
+        let _ = write_pending_locked(instance, &remaining);
+    }
+    Ok(remaining)
+}
+
+/// Fast count of pending manual downloads on `instance` for UI badges/banners.
+pub fn pending_manual_count(instance: &Instance) -> usize {
+    let path = instance.dir.join(PENDING_MANUAL_FILE);
+    if !path.is_file() {
+        return 0;
+    }
+    let Ok(Some(stored)) = fsutil::read_json::<Vec<ManualDownload>>(&path) else {
+        return 0;
+    };
+    stored
+        .iter()
+        .filter(|item| !pending_file_exists(instance, item))
+        .count()
+}
+
+/// Merges new manual downloads into the instance's `pending_manual.json`.
+pub fn merge_pending_manual(
+    instance: &Instance,
+    items: &[ManualDownload],
+) -> Result<Vec<ManualDownload>> {
+    let _guard = INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let path = instance.dir.join(PENDING_MANUAL_FILE);
+    let mut stored: Vec<ManualDownload> = fsutil::read_json(&path)?.unwrap_or_default();
+    for item in items {
+        if pending_file_exists(instance, item) {
+            continue;
+        }
+        if !stored.iter().any(|x| x.entry.file == item.entry.file) {
+            stored.push(item.clone());
+        }
+    }
+    write_pending_locked(instance, &stored)?;
+    Ok(stored)
+}
+
+/// Clears the instance's pending manual downloads list.
+pub fn clear_pending_manual(instance: &Instance) -> Result<()> {
+    let _guard = INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    write_pending_locked(instance, &[])
+}
+
 /// Picks up manual downloads from `downloads_dir` (by name, then by hash), moving them
 /// into place. Returns the titles that were found.
 pub fn collect_manual(
@@ -776,17 +1131,44 @@ pub fn collect_manual(
     items: &[ManualDownload],
     downloads_dir: &Path,
 ) -> Result<Vec<String>> {
-    let mut found = Vec::new();
+    let report = collect_manual_in(instance, items, &[downloads_dir.to_path_buf()], &[])?;
+    Ok(report.found_titles)
+}
+
+/// Scans `dirs` (moving matches) and `explicit_files` (copying matches) for pending manual
+/// downloads, updating `content.json` and `pending_manual.json`.
+pub fn collect_manual_in(
+    instance: &Instance,
+    items: &[ManualDownload],
+    dirs: &[PathBuf],
+    explicit_files: &[PathBuf],
+) -> Result<ManualCollectReport> {
+    let mut found_titles = Vec::new();
+    let mut found_files = Vec::new();
+    let mut remaining = Vec::new();
+
     let _guard = INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut index = ContentIndex::load(instance)?;
-    let candidates: Vec<PathBuf> = std::fs::read_dir(downloads_dir)
-        .map(|r| {
-            r.flatten()
-                .map(|e| e.path())
-                .filter(|p| p.is_file())
-                .collect()
-        })
-        .unwrap_or_default();
+
+    let mut candidates: Vec<(PathBuf, bool)> = Vec::new();
+    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+    for p in explicit_files {
+        if p.is_file() && !is_temp_download(p) && seen_paths.insert(p.clone()) {
+            candidates.push((p.clone(), false)); // explicit file: copy, don't delete source
+        }
+    }
+    for dir in dirs {
+        if let Ok(read) = std::fs::read_dir(dir) {
+            for entry in read.flatten() {
+                let p = entry.path();
+                if p.is_file() && !is_temp_download(&p) && seen_paths.insert(p.clone()) {
+                    candidates.push((p, true)); // watched download dir: move
+                }
+            }
+        }
+    }
+
+    let mut consumed: HashSet<PathBuf> = HashSet::new();
     for item in items {
         let allowed_prefix = ["mods/", "resourcepacks/", "shaderpacks/", "saves/"]
             .iter()
@@ -797,43 +1179,119 @@ pub fn collect_manual(
         let Ok(dest) = safe_join(&instance.game_dir(), &item.entry.file) else {
             continue;
         };
-        if dest.exists() {
-            found.push(item.title.clone());
+        if dest.exists()
+            || instance
+                .game_dir()
+                .join(format!("{}{DISABLED}", item.entry.file))
+                .exists()
+        {
+            found_titles.push(item.title.clone());
+            found_files.push(item.entry.file.clone());
             continue;
         }
-        let by_name = candidates.iter().find(|p| {
-            p.file_name()
-                .is_some_and(|n| n.to_string_lossy() == item.file_name)
-        });
-        let matching = |p: &&PathBuf| match &item.sha1 {
+
+        let want_norm = normalize_file_name(&item.file_name);
+        let want_ext = Path::new(&item.file_name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase);
+        let matching = |p: &Path| match &item.sha1 {
             Some(h) => fsutil::sha1_file(p).is_ok_and(|s| s.eq_ignore_ascii_case(h)),
             None => true,
         };
-        let hit = by_name.filter(matching).or_else(|| {
-            // Browsers may rename duplicates ("file (1).jar"); fall back to size + hash.
-            item.sha1.as_ref()?;
-            candidates
-                .iter()
-                .filter(|p| {
-                    item.size
-                        .is_none_or(|s| p.metadata().is_ok_and(|m| m.len() == s))
+
+        let by_name = candidates.iter().find(|(p, _)| {
+            !consumed.contains(p)
+                && p.file_name().is_some_and(|n| {
+                    let s = n.to_string_lossy();
+                    s == item.file_name || normalize_file_name(&s) == want_norm
                 })
-                .find(matching)
         });
-        if let Some(src) = hit {
+        let hit = by_name
+            .filter(|(p, _)| matching(p))
+            .or_else(|| {
+                // Browsers may rename duplicates ("file (1).jar"); fall back to size + hash.
+                item.sha1.as_ref()?;
+                candidates
+                    .iter()
+                    .filter(|(p, _)| {
+                        !consumed.contains(p)
+                            && item
+                                .size
+                                .is_none_or(|s| p.metadata().is_ok_and(|m| m.len() == s))
+                    })
+                    .find(|(p, _)| matching(p))
+            })
+            .or_else(|| {
+                // If size metadata was absent or slightly off, still match SHA-1 on same extension.
+                item.sha1.as_ref()?;
+                item.size?;
+                candidates
+                    .iter()
+                    .filter(|(p, _)| {
+                        !consumed.contains(p)
+                            && want_ext.as_ref().is_none_or(|ext| {
+                                p.extension()
+                                    .and_then(|e| e.to_str())
+                                    .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+                            })
+                    })
+                    .find(|(p, _)| matching(p))
+            });
+
+        if let Some((src, should_move)) = hit {
             if let Some(parent) = dest.parent() {
                 std::fs::create_dir_all(parent).at(parent)?;
             }
-            if std::fs::rename(src, &dest).is_err() {
-                std::fs::copy(src, &dest).at(src)?;
-                let _ = std::fs::remove_file(src);
+            let transfer_res = if *should_move {
+                match std::fs::rename(src, &dest) {
+                    Ok(()) => Ok(()),
+                    Err(e) if is_transient_lock(&e) => Err(e),
+                    Err(_) => std::fs::copy(src, &dest).map(|_| {
+                        let _ = std::fs::remove_file(src);
+                    }),
+                }
+            } else {
+                std::fs::copy(src, &dest).map(|_| ())
+            };
+            match transfer_res {
+                Ok(()) => {
+                    consumed.insert(src.clone());
+                    index.upsert(item.entry.clone());
+                    found_titles.push(item.title.clone());
+                    found_files.push(item.entry.file.clone());
+                }
+                Err(e) if is_transient_lock(&e) => {
+                    // Browser or antivirus still finalizing the file; pick it up next tick.
+                    tracing::debug!("skipping temporarily locked download {}: {e}", src.display());
+                    remaining.push(item.clone());
+                }
+                Err(e) => return Err(Error::Io { path: src.clone(), source: e }),
             }
-            index.upsert(item.entry.clone());
-            found.push(item.title.clone());
+        } else {
+            remaining.push(item.clone());
         }
     }
     index.save(instance)?;
-    Ok(found)
+
+    // Keep pending_manual.json synchronized by pruning any found items.
+    let pending_path = instance.dir.join(PENDING_MANUAL_FILE);
+    if pending_path.is_file()
+        && let Ok(Some(mut stored)) = fsutil::read_json::<Vec<ManualDownload>>(&pending_path)
+    {
+        let found_set: HashSet<&str> = found_files.iter().map(String::as_str).collect();
+        let before = stored.len();
+        stored.retain(|x| !found_set.contains(x.entry.file.as_str()) && !pending_file_exists(instance, x));
+        if stored.len() != before {
+            let _ = write_pending_locked(instance, &stored);
+        }
+    }
+
+    Ok(ManualCollectReport {
+        found_titles,
+        found_files,
+        remaining,
+    })
 }
 
 #[cfg(test)]
@@ -866,10 +1324,10 @@ mod tests {
         assert!(remove(&inst, "mods/.").is_err());
         assert!(mods.is_dir(), "refusing empty/dot target keeps mods folder");
 
-        // Manual pickup: a renamed duplicate is still found by hash.
+        // Manual pickup: a renamed duplicate is still found by hash, and .crdownload is ignored.
         let downloads = dir.path().join("Downloads");
         std::fs::create_dir_all(&downloads).unwrap();
-        std::fs::write(downloads.join("jei (1).jar"), b"abc").unwrap();
+        std::fs::write(downloads.join("jei.jar.crdownload"), b"abc").unwrap();
         let entry = ContentEntry {
             file: "mods/jei.jar".into(),
             kind: ContentKind::Mod,
@@ -890,10 +1348,16 @@ mod tests {
             size: Some(3),
             entry,
         };
+        merge_pending_manual(&inst, std::slice::from_ref(&manual)).unwrap();
+        assert_eq!(pending_manual_count(&inst), 1);
+        assert!(collect_manual(&inst, std::slice::from_ref(&manual), &downloads).unwrap().is_empty());
+
+        std::fs::write(downloads.join("jei (1).jar"), b"abc").unwrap();
         assert_eq!(
             collect_manual(&inst, &[manual], &downloads).unwrap(),
             ["JEI"]
         );
+        assert_eq!(pending_manual_count(&inst), 0);
         assert!(mods.join("jei.jar").exists());
         let listed = list(&inst).unwrap();
         assert_eq!(
@@ -908,5 +1372,18 @@ mod tests {
 
         remove(&inst, "mods/sodium.jar").unwrap();
         assert!(!mods.join("sodium.jar").exists());
+    }
+
+    #[test]
+    fn filename_and_version_token_matching() {
+        assert_eq!(normalize_file_name("My+Mod%201.0.jar"), "my mod 1.0.jar");
+        let toks = extract_version_tokens(
+            "insight-chests-neoforge-1.21.1-1.0.5.jar",
+            "InSight Chests 1.0.5",
+            "1.21.1",
+        );
+        assert_eq!(toks, ["1.0.5"]);
+        assert!(contains_version_token("insightchests-1.21.1-1.0.5", "1.0.5"));
+        assert!(!contains_version_token("insightchests-1.21.1-1.0.50", "1.0.5"));
     }
 }
