@@ -9,6 +9,7 @@
   let loaded = $state(false);
   let capturing = $state<string | null>(null);
   let source = $state("");
+  let rangeDraft = $state<Record<string, number>>({});
 
   $effect(() => {
     api.gameOptions()
@@ -17,10 +18,12 @@
   });
 
   async function save(next: Record<string, string>) {
+    const prev = opts;
     opts = next;
     try {
       await api.saveGameOptions(next);
     } catch (e) {
+      opts = prev;
       app.toast(errorText(e));
     }
   }
@@ -54,15 +57,26 @@
   // Mouse buttons are taken window-wide while waiting. Side buttons (4 and 5) may arrive
   // only as a release, and that release would otherwise move the app back or forward.
   let swallowRelease = false;
-  // The click that follows a bound left click mustn't start waiting again.
   let swallowClick = false;
+  let swallowContext = false;
 
   function onpress(e: MouseEvent) {
     if (!capturing) return;
     e.preventDefault();
     e.stopPropagation();
     swallowRelease = true;
+    if (e.button === 2) {
+      swallowContext = true;
+      setTimeout(() => (swallowContext = false), 300);
+    }
     bind(capturing, mouseName(e.button));
+  }
+
+  function oncontextcapture(e: MouseEvent) {
+    if (!swallowContext && !capturing) return;
+    swallowContext = false;
+    e.preventDefault();
+    e.stopPropagation();
   }
 
   function onclickcapture(e: MouseEvent) {
@@ -144,7 +158,7 @@
   }
 </script>
 
-<svelte:window onkeydowncapture={onkeydown} onmousedowncapture={onpress} onmouseupcapture={onrelease} {onclickcapture} />
+<svelte:window onkeydowncapture={onkeydown} onmousedowncapture={onpress} onmouseupcapture={onrelease} {onclickcapture} oncontextmenu={oncontextcapture} />
 
 <div class="scroll"><div class="page">
   <h1 class="headline big">Game</h1>
@@ -174,6 +188,9 @@
           {@const value = opts[`key_${k.id}`] ?? k.def}
           {@const custom = opts[`key_${k.id}`] !== undefined && value !== k.def}
           <Row title={k.label}>
+            {#if value !== UNBOUND}
+              <button class="icon-btn state" title="Unbind {k.label}" aria-label="Unbind {k.label}" onclick={() => set(`key_${k.id}`, UNBOUND)}><span class="icon">block</span></button>
+            {/if}
             {#if custom}
               <button class="icon-btn state" title="Use the default, {keyLabel(k.def)}" aria-label="Reset {k.label}" onclick={() => set(`key_${k.id}`, null)}><span class="icon">undo</span></button>
             {/if}
@@ -184,7 +201,6 @@
               class:clash={(clashes.get(value) ?? 0) > 1}
               title={(clashes.get(value) ?? 0) > 1 ? "Also used by another action" : undefined}
               onclick={() => (capturing = capturing === k.id ? capturing : k.id)}
-              oncontextmenu={(e) => capturing === k.id && e.preventDefault()}
             >{capturing === k.id ? "Press a key or button" : keyLabel(value)}</button>
           </Row>
         {/each}
@@ -195,10 +211,26 @@
       <h2 class="title-l">Video and mouse</h2>
       <div class="group">
         {#each RANGES as r (r.key)}
-          {@const n = rangeValue(r)}
+          {@const n = rangeDraft[r.key] ?? rangeValue(r)}
           <Row title={r.label}>
             <span class="value muted">{r.show(n)}</span>
-            <input type="range" min={r.min} max={r.max} step={r.step} value={n} aria-label={r.label} oninput={(e) => set(r.key, r.fromUi(+e.currentTarget.value))} />
+            <input
+              class="slider range-slider"
+              type="range"
+              min={r.min}
+              max={r.max}
+              step={r.step}
+              value={n}
+              style:--pct="{((n - r.min) / (r.max - r.min)) * 100}%"
+              aria-label={r.label}
+              oninput={(e) => (rangeDraft = { ...rangeDraft, [r.key]: +e.currentTarget.value })}
+              onchange={(e) => {
+                const v = +e.currentTarget.value;
+                const { [r.key]: _, ...rest } = rangeDraft;
+                rangeDraft = rest;
+                set(r.key, r.fromUi(v));
+              }}
+            />
             <button class="icon-btn state" title="Use the game's default" aria-label="Reset {r.label}" disabled={opts[r.key] === undefined} onclick={() => set(r.key, null)}><span class="icon">undo</span></button>
           </Row>
         {/each}
@@ -220,7 +252,7 @@
 
 <style>
   .scroll { height: 100%; overflow-y: auto; }
-  .page { padding: 56px 40px 72px 8px; max-width: 1280px; }
+  .page { padding: 56px 36px 72px 24px; max-width: 1280px; }
   .big { font-size: 56px; }
   .intro { margin: 10px 0 28px; max-width: 58ch; }
   section { padding-top: 36px; }
@@ -243,5 +275,5 @@
   .key.capturing { background: var(--accent); color: var(--on-accent, #fff); }
   .key.clash { box-shadow: inset 0 0 0 2px #ff9500; }
   .value { min-width: 84px; text-align: right; font-size: 14px; font-variant-numeric: tabular-nums; }
-  input[type="range"] { width: 220px; accent-color: var(--accent); }
+  .range-slider { width: 220px; }
 </style>

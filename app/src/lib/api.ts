@@ -113,6 +113,82 @@ export interface Instance {
   icon_version: number;
   /** Friends can join this instance with a share code. */
   shared: boolean;
+  /** Hosting a Co-op building session. */
+  coop_host: boolean;
+  /** Joined a friend's Co-op building session. */
+  coop_guest: boolean;
+  /** Pinned/favorite instances stay at the top of the library. */
+  pinned: boolean;
+}
+
+export interface CoopPermissions {
+  allow_mods: boolean;
+  allow_configs: boolean;
+}
+
+export type CoopAction = "added" | "updated" | "removed" | "enabled" | "disabled";
+
+export interface CoopEvent {
+  seq: number;
+  at: string;
+  instance_id: string;
+  actor: string;
+  action: CoopAction;
+  path: string;
+  detail?: string | null;
+}
+
+export interface CoopStatus {
+  rev: number;
+  fingerprint: string;
+  name: string;
+  game_version: string;
+  loader: Loader;
+  loader_version: string | null;
+  permissions: CoopPermissions;
+  events: CoopEvent[];
+}
+
+export interface CoopHostView {
+  active: boolean;
+  code: string | null;
+  opened: boolean;
+  port: number;
+  permissions: CoopPermissions;
+  custom_addr: string | null;
+  events: CoopEvent[];
+}
+
+export interface CoopGuestStatus {
+  online: boolean;
+  behind: boolean;
+  actor: string;
+  host_name: string;
+  status: CoopStatus | null;
+  error: string | null;
+}
+
+export interface ConfigFileInfo {
+  path: string;
+  size: number;
+  modified: number;
+  editable: boolean;
+}
+
+export interface ConfigContent {
+  path: string;
+  content: string;
+  sha1: string;
+  size: number;
+}
+
+export type ConfigSaveOutcome =
+  | { status: "saved"; file: ConfigContent }
+  | { status: "conflict"; current_sha1: string; current_content: string | null };
+
+export interface Screenshot {
+  path: string;
+  taken: number;
 }
 
 export interface Overview {
@@ -120,7 +196,7 @@ export interface Overview {
   worlds: number;
   size: number;
   startup_ms: number | null;
-  screenshots: { path: string; taken: number }[];
+  screenshots: Screenshot[];
 }
 
 export interface StartupReport {
@@ -188,6 +264,7 @@ export interface Bootstrap {
   settings: Settings;
   curseforge_configured: boolean;
   curseforge_builtin: boolean;
+  curseforge_custom_key: boolean;
   horizon_supported: boolean;
   accounts: AccountStore;
   instances: Instance[];
@@ -196,6 +273,13 @@ export interface Bootstrap {
 }
 
 export interface JavaProbe {
+  version: string;
+  major: number;
+  arch: string;
+}
+
+export interface DiscoveredJava {
+  path: string;
   version: string;
   major: number;
   arch: string;
@@ -337,7 +421,7 @@ export interface HorizonStatus {
 export type MsaStatus =
   | { kind: "idle" }
   | { kind: "waiting" }
-  | { kind: "done"; accounts: AccountStore }
+  | { kind: "done"; accounts: AccountStore; username?: string | null }
   | { kind: "failed"; message: string };
 
 export interface InstallRequest {
@@ -348,6 +432,7 @@ export interface InstallRequest {
   kind: ContentKind;
   world: string | null;
   title: string;
+  replace_file?: string | null;
 }
 
 export type Fix =
@@ -397,11 +482,21 @@ export const api = {
     invoke<Instance>("create_instance", { name, version, material, loader, loaderVersion }),
   updateInstance: (id: string, name: string, material: string | null, overrides: Overrides) =>
     invoke<Instance>("update_instance", { id, name, material, overrides }),
+  setInstancePinned: (id: string, pinned: boolean) =>
+    invoke<Instance>("set_instance_pinned", { id, pinned }),
+  duplicateInstance: (id: string, name: string, includeWorlds: boolean) =>
+    invoke<Instance>("duplicate_instance", { id, name, includeWorlds }),
+  changeInstanceVersion: (id: string, gameVersion: string, loader: Loader, loaderVersion: string | null) =>
+    invoke<Instance>("change_instance_version", { id, gameVersion, loader, loaderVersion }),
   setInstanceIcon: (id: string, path: string) => invoke<Instance>("set_instance_icon", { id, path }),
   importBackground: (path: string) => invoke<string>("import_background", { path }),
   clearInstanceIcon: (id: string) => invoke<Instance>("clear_instance_icon", { id }),
   instanceOverview: (id: string) => invoke<Overview>("instance_overview", { id }),
+  listScreenshots: (id: string) => invoke<Screenshot[]>("list_screenshots", { id }),
   openScreenshot: (id: string, name: string) => invoke<void>("open_screenshot", { id, name }),
+  deleteScreenshot: (id: string, name: string) => invoke<void>("delete_screenshot", { id, name }),
+  useScreenshotAsIcon: (id: string, name: string) => invoke<Instance>("use_screenshot_as_icon", { id, name }),
+  uploadLog: (id: string) => invoke<string>("upload_log", { id }),
   shareFiles: () => invoke<{ linked: number; saved: number }>("share_files"),
   setPresence: (details: string | null, line: string | null) => invoke<void>("set_presence", { details, line }),
   gameOptions: () => invoke<Record<string, string>>("game_options"),
@@ -416,13 +511,15 @@ export const api = {
   addOfflineAccount: (username: string) => invoke<AccountStore>("add_offline_account", { username }),
   removeAccount: (uuid: string) => invoke<AccountStore>("remove_account", { uuid }),
   setActiveAccount: (uuid: string) => invoke<AccountStore>("set_active_account", { uuid }),
+  discoverJavas: () => invoke<DiscoveredJava[]>("discover_javas"),
   probeJava: (path: string) => invoke<JavaProbe>("probe_java", { path }),
   openFolder: (target: "instance" | "logs" | "data", id?: string) =>
     invoke<void>("open_folder", { target, id: id ?? null }),
   sessions: () => invoke<Record<string, SessionView>>("sessions"),
   logs: (id: string, after: number) => invoke<LogEntry[]>("logs", { id, after }),
   clearLogs: (id: string) => invoke<void>("clear_logs", { id }),
-  launch: (id: string, repair: boolean) => invoke<void>("launch", { id, repair }),
+  launch: (id: string, repair: boolean, quickPlayWorld: string | null = null) =>
+    invoke<void>("launch", { id, repair, quickPlayWorld }),
   stop: (id: string) => invoke<void>("stop", { id }),
   quit: () => invoke<void>("quit"),
   loaderVersions: (loader: Loader, mc: string) => invoke<LoaderVersion[]>("loader_versions", { loader, mc }),
@@ -431,6 +528,8 @@ export const api = {
   projectVersions: (source: Source, id: string, kind: ContentKind, instanceId: string | null) =>
     invoke<ProjectVersion[]>("project_versions", { source, id, kind, instanceId }),
   installContent: (request: InstallRequest) => invoke<number>("install_content", { request }),
+  installLocalContent: (id: string, kind: ContentKind, paths: string[]) =>
+    invoke<string[]>("install_local_content", { id, kind, paths }),
   installPack: (source: Source, projectId: string, versionId: string, title: string, iconUrl: string | null) =>
     invoke<number>("install_pack", { request: { source, project_id: projectId, version_id: versionId, title, icon_url: iconUrl } }),
   importPackFile: (path: string) => invoke<number>("import_pack_file", { path }),
@@ -439,6 +538,20 @@ export const api = {
   shareStop: (id: string) => invoke<void>("share_stop", { id }),
   syncJoin: (code: string) => invoke<number>("sync_join", { code }),
   syncNow: (id: string) => invoke<number>("sync_now", { id }),
+  coopHostStatus: (id: string) => invoke<CoopHostView>("coop_host_status", { id }),
+  coopStart: (id: string, permissions: CoopPermissions, customAddr: string | null = null) =>
+    invoke<CoopHostView>("coop_start", { id, permissions, customAddr }),
+  coopRegenerate: (id: string) => invoke<CoopHostView>("coop_regenerate", { id }),
+  coopStop: (id: string) => invoke<void>("coop_stop", { id }),
+  coopJoin: (code: string, actor: string | null = null) => invoke<number>("coop_join", { code, actor }),
+  coopGuestStatus: (id: string) => invoke<CoopGuestStatus>("coop_guest_status", { id }),
+  coopSetActor: (id: string, actor: string) => invoke<string>("coop_set_actor", { id, actor }),
+  coopHostEvents: (id: string) => invoke<CoopEvent[]>("coop_host_events", { id }),
+  configList: (id: string) => invoke<ConfigFileInfo[]>("config_list", { id }),
+  configRead: (id: string, path: string) => invoke<ConfigContent>("config_read", { id, path }),
+  configWrite: (id: string, path: string, content: string, baseSha1: string | null = null, force = false) =>
+    invoke<ConfigSaveOutcome>("config_write", { id, path, content, baseSha1, force }),
+  configDelete: (id: string, path: string) => invoke<void>("config_delete", { id, path }),
   contentList: (id: string) => invoke<InstalledContent[]>("content_list", { id }),
   contentSetEnabled: (id: string, file: string, enabled: boolean) => invoke<void>("content_set_enabled", { id, file, enabled }),
   contentRemove: (id: string, file: string) => invoke<void>("content_remove", { id, file }),

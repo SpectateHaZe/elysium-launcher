@@ -1,6 +1,6 @@
 //! World backups: each world zipped into `<instance>/backups/<world>/<time>.zip`.
 
-use std::io::{Read, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Local, TimeZone};
@@ -23,7 +23,7 @@ fn backups_dir(instance: &Instance) -> PathBuf {
 }
 
 fn check_name(name: &str) -> Result<&str> {
-    if name.is_empty() || name.contains(['/', '\\']) || name == "." || name == ".." {
+    if name.is_empty() || name.contains(['/', '\\', ':']) || name == "." || name == ".." {
         return Err(Error::Invalid(format!("invalid name {name:?}")));
     }
     Ok(name)
@@ -70,15 +70,18 @@ fn write_zip(src: &Path, tmp: &Path, out: &Path, progress: &Progress) -> Result<
     let mut stack = vec![src.to_owned()];
     while let Some(dir) = stack.pop() {
         for entry in std::fs::read_dir(&dir).at(&dir)?.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
             let path = entry.path();
             let rel = path
                 .strip_prefix(src)
                 .unwrap_or(&path)
                 .to_string_lossy()
                 .replace('\\', "/");
-            if path.is_dir() {
+            if ft.is_dir() {
                 stack.push(path);
-            } else if rel != "session.lock" {
+            } else if ft.is_file() && rel != "session.lock" {
                 progress.check()?;
                 let opts = if rel.ends_with(".mca") {
                     store
@@ -86,11 +89,8 @@ fn write_zip(src: &Path, tmp: &Path, out: &Path, progress: &Progress) -> Result<
                     deflate
                 };
                 zip.start_file(rel, opts).map_err(zerr)?;
-                let mut data = Vec::new();
-                std::fs::File::open(&path)
-                    .and_then(|mut f| f.read_to_end(&mut data))
-                    .at(&path)?;
-                zip.write_all(&data).at(out)?;
+                let mut f = std::fs::File::open(&path).at(&path)?;
+                io::copy(&mut f, &mut zip).at(out)?;
             }
         }
     }
@@ -169,7 +169,7 @@ pub fn list(instance: &Instance) -> Result<Vec<Backup>> {
             else {
                 continue;
             };
-            let Some(created) = Local.from_local_datetime(&naive).single() else {
+            let Some(created) = Local.from_local_datetime(&naive).earliest() else {
                 continue;
             };
             out.push(Backup {
@@ -207,18 +207,20 @@ pub fn auto_backup(instance: &Instance, keep: u32, progress: &Progress) -> Resul
     Ok(made)
 }
 
-/// Restores a backup. The world as it is now is backed up first, so nothing is lost.
+/// Restores a backup. The backup archive is validated and unpacked before replacing the
+/// live world, and the world as it is now is backed up first so nothing is lost.
 pub fn restore(instance: &Instance, world: &str, file: &str, keep: u32) -> Result<()> {
     let (world, file) = (check_name(world)?, check_name(file)?);
     let zip_path = backups_dir(instance).join(world).join(file);
     if !zip_path.is_file() {
         return Err(Error::Invalid(format!("backup {file} not found")));
     }
-    let dest = instance.game_dir().join("saves").join(world);
-    if dest.join("level.dat").exists() {
-        backup_world(instance, world, keep.saturating_add(1), &Progress::new())?;
-        std::fs::remove_dir_all(&dest).at(&dest)?;
-    }
+    // Validate and extract into a staging folder first so a corrupt archive or disk-full
+    // error can never leave the live world missing.
+    let saves = instance.game_dir().join("saves");
+    std::fs::create_dir_all(&saves).at(&saves)?;
+    let staging = saves.join(format!(".{world}.restore-staging"));
+    let _ = std::fs::remove_dir_all(&staging);
     let mut archive =
         zip::ZipArchive::new(std::fs::File::open(&zip_path).at(&zip_path)?).map_err(|source| {
             Error::Zip {
@@ -226,10 +228,45 @@ pub fn restore(instance: &Instance, world: &str, file: &str, keep: u32) -> Resul
                 source,
             }
         })?;
-    archive.extract(&dest).map_err(|source| Error::Zip {
-        path: zip_path,
-        source,
-    })
+    if let Err(source) = archive.extract(&staging) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(Error::Zip {
+            path: zip_path,
+            source,
+        });
+    }
+    drop(archive);
+
+    let dest = saves.join(world);
+    if dest.join("level.dat").exists() {
+        // Take a safety backup without pruning the target backup we are restoring from.
+        let safety_keep = list(instance)?
+            .into_iter()
+            .filter(|b| b.world == world)
+            .count()
+            .max(keep as usize)
+            .saturating_add(1) as u32;
+        if let Err(e) = backup_world(instance, world, safety_keep, &Progress::new()) {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(e);
+        }
+    }
+    let old_aside = saves.join(format!(".{world}.restore-old"));
+    let _ = std::fs::remove_dir_all(&old_aside);
+    let had_dest = dest.exists();
+    if had_dest && let Err(e) = std::fs::rename(&dest, &old_aside).at(&dest) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&staging, &dest).at(&dest) {
+        if had_dest {
+            let _ = std::fs::rename(&old_aside, &dest);
+        }
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(e);
+    }
+    let _ = std::fs::remove_dir_all(&old_aside);
+    Ok(())
 }
 
 #[cfg(test)]

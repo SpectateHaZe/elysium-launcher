@@ -8,8 +8,9 @@
   import { convertFileSrc } from "@tauri-apps/api/core";
   import { theme } from "../lib/dark.svelte";
   import { hexToHsv, hsvToHex, isHex } from "../lib/color";
+  import { trapFocus } from "../lib/focus";
 
-  const DEFAULTS = { custom_colors: ["#ff8cc8", "#a98bff"], custom_angle: 235, custom_intensity: 40 };
+  const DEFAULTS = { custom_colors: ["#ff8cc8", "#a98bff"], custom_angle: 235, custom_intensity: 40, background_image: "", background_blur: 16 };
   const MAX = 5;
 
   const draft = $derived(app.themePreview!);
@@ -59,9 +60,13 @@
     const up = () => {
       el.removeEventListener("pointermove", at);
       el.removeEventListener("pointerup", up);
+      el.removeEventListener("pointercancel", up);
+      el.removeEventListener("lostpointercapture", up);
     };
     el.addEventListener("pointermove", at);
     el.addEventListener("pointerup", up);
+    el.addEventListener("pointercancel", up);
+    el.addEventListener("lostpointercapture", up);
   }
 
   // Arrow keys move the pickers too (Shift for bigger steps).
@@ -120,7 +125,11 @@
   }
 
   const isDefault = $derived(
-    a.custom_angle === DEFAULTS.custom_angle && a.custom_intensity === DEFAULTS.custom_intensity && colors.join() === DEFAULTS.custom_colors.join(),
+    a.custom_angle === DEFAULTS.custom_angle &&
+      a.custom_intensity === DEFAULTS.custom_intensity &&
+      a.background_image === "" &&
+      a.background_blur === DEFAULTS.background_blur &&
+      colors.join() === DEFAULTS.custom_colors.join(),
   );
   function reset() {
     patch({ ...DEFAULTS, custom_colors: [...DEFAULTS.custom_colors] });
@@ -157,9 +166,7 @@
   const handlePos = (i: number) => (colors.length === 1 ? 0 : i / (colors.length - 1));
 </script>
 
-<svelte:window onkeydown={(e) => e.key === "Escape" && close()} />
-
-<aside class="editor" aria-label="Customize your theme" transition:fly={{ x: 40, duration: 320, easing: cubicOut }}>
+<aside class="editor" aria-label="Customize your theme" use:trapFocus transition:fly={{ x: 40, duration: 280, easing: cubicOut }}>
   <header>
     <h2>Customize your theme</h2>
     <button class="icon-btn state" title="Close without saving" aria-label="Close without saving" onclick={close}><span class="icon">close</span></button>

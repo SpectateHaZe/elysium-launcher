@@ -177,6 +177,8 @@ export function applyAppearance(a: Appearance, dark: boolean) {
     "--accent": accent,
     "--on-accent": onColor(accent),
     "--accent-soft": mix(accent, t.card, dark ? 0.24 : 0.14),
+    "--danger": dark ? "#ff453a" : "#ff3b30",
+    "--success": dark ? "#30d158" : "#118a43",
   };
   for (const [k, v] of Object.entries(vars)) root.style.setProperty(k, v);
   root.style.setProperty("--backdrop", a.palette === "custom" ? customBackdrop(a, t.bg) : backdrop(gradientColors(a), t.bg, dark));

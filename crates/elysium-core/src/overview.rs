@@ -30,6 +30,11 @@ pub struct Screenshot {
 
 pub const SCREENSHOTS: usize = 12;
 
+/// All screenshots in the instance's `screenshots/` folder, newest first.
+pub fn all_screenshots(instance: &Instance) -> Vec<Screenshot> {
+    screenshots(&instance.game_dir().join("screenshots"), usize::MAX)
+}
+
 pub fn overview(instance: &Instance) -> Overview {
     let game = instance.game_dir();
     let mods = std::fs::read_dir(game.join("mods"))
@@ -44,7 +49,7 @@ pub fn overview(instance: &Instance) -> Overview {
         worlds: crate::backup::worlds(instance).len(),
         size: dir_size(&game),
         startup_ms: crate::startup::history(instance).last().map(|r| r.total_ms),
-        screenshots: screenshots(&game.join("screenshots")),
+        screenshots: screenshots(&game.join("screenshots"), SCREENSHOTS),
     }
 }
 
@@ -59,11 +64,11 @@ fn millis(t: SystemTime) -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-fn screenshots(dir: &Path) -> Vec<Screenshot> {
+fn screenshots(dir: &Path, limit: usize) -> Vec<Screenshot> {
     let mut shots: Vec<Screenshot> = std::fs::read_dir(dir)
         .map(|r| {
             r.flatten()
-                .filter(|e| has_ext(&e.path(), &["png", "jpg", "jpeg"]))
+                .filter(|e| has_ext(&e.path(), &["png", "jpg", "jpeg", "webp"]))
                 .filter_map(|e| {
                     let meta = e.metadata().ok().filter(|m| m.is_file())?;
                     Some(Screenshot {
@@ -75,7 +80,7 @@ fn screenshots(dir: &Path) -> Vec<Screenshot> {
         })
         .unwrap_or_default();
     shots.sort_by_key(|s| std::cmp::Reverse(s.taken));
-    shots.truncate(SCREENSHOTS);
+    shots.truncate(limit);
     shots
 }
 

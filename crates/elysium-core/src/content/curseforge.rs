@@ -317,15 +317,22 @@ impl CurseForge {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let d: Data<Vec<CfMod>> = self
-            .send(
-                self.http
-                    .client()
-                    .post(format!("{}/v1/mods", self.base))
-                    .json(&json!({ "modIds": ids })),
-            )
-            .await?;
-        Ok(d.data)
+        let mut unique: Vec<u64> = ids.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        let mut out = Vec::new();
+        for chunk in unique.chunks(250) {
+            let d: Data<Vec<CfMod>> = self
+                .send(
+                    self.http
+                        .client()
+                        .post(format!("{}/v1/mods", self.base))
+                        .json(&json!({ "modIds": chunk })),
+                )
+                .await?;
+            out.extend(d.data);
+        }
+        Ok(out)
     }
 
     pub async fn project(&self, id: &str) -> Result<ProjectDetails> {
@@ -388,15 +395,19 @@ impl CurseForge {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let d: Data<Vec<CfFile>> = self
-            .send(
-                self.http
-                    .client()
-                    .post(format!("{}/v1/mods/files", self.base))
-                    .json(&json!({ "fileIds": ids })),
-            )
-            .await?;
-        Ok(d.data)
+        let mut out = Vec::new();
+        for chunk in ids.chunks(250) {
+            let d: Data<Vec<CfFile>> = self
+                .send(
+                    self.http
+                        .client()
+                        .post(format!("{}/v1/mods/files", self.base))
+                        .json(&json!({ "fileIds": chunk })),
+                )
+                .await?;
+            out.extend(d.data);
+        }
+        Ok(out)
     }
 
     pub async fn versions(

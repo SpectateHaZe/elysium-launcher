@@ -7,6 +7,7 @@ pub mod account;
 pub mod assets;
 pub mod auth;
 pub mod backup;
+pub mod configs;
 pub mod content;
 pub mod crash;
 pub mod error;

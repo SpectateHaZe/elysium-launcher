@@ -1,7 +1,8 @@
 <!-- Material 3 navigation rail. -->
 <script lang="ts">
   import { app } from "../lib/store.svelte";
-  import logo from "../assets/logo.svg";
+  import logo from "../assets/logo.png";
+  import SkinFace from "./SkinFace.svelte";
 
   const items = [
     { route: "home", icon: "home", label: "Home" },
@@ -14,8 +15,21 @@
   const current = $derived(app.route.name === "logs" || app.route.name === "content" ? "home" : app.route.name);
 
   // One highlight that slides to the active tab instead of each tab lighting up on its own.
+  let listEl = $state<HTMLUListElement>();
   let marks = $state<HTMLElement[]>([]);
+  let layoutTick = $state(0);
+
+  $effect(() => {
+    const el = listEl;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => layoutTick++);
+    ro.observe(el);
+    return () => ro.disconnect();
+  });
+
   const pillY = $derived.by(() => {
+    void layoutTick;
+    void app.settings?.appearance.text_size;
     const i = items.findIndex((it) => it.route === current);
     const el = marks[i];
     return el ? el.offsetTop : null;
@@ -23,10 +37,10 @@
 </script>
 
 <nav class="rail" aria-label="Main">
-  <div class="mark" title="Elysium Launcher">
+  <button class="mark" title="Elysium Launcher" aria-label="Elysium Home" onclick={() => (app.route = { name: "home" })}>
     <img src={logo} alt="" width="44" height="44" />
-  </div>
-  <ul>
+  </button>
+  <ul bind:this={listEl}>
     {#if pillY !== null}<span class="pill" style:transform="translateY({pillY}px)" aria-hidden="true"></span>{/if}
     {#each items as item, i (item.route)}
       {@const active = current === item.route}
@@ -45,11 +59,23 @@
   </ul>
   <div class="spacer"></div>
   <button
+    class="cmd icon-btn state"
+    title="Quick search (Ctrl+K)"
+    aria-label="Quick search (Ctrl+K)"
+    onclick={() => (app.paletteOpen = true)}
+  >
+    <span class="icon">search</span>
+  </button>
+  <button
     class="avatar state"
+    class:has-skin={!!app.activeAccount?.skin?.url}
     title={app.activeAccount ? `Playing as ${app.activeAccount.username}` : "Not signed in: games open in the Minecraft Launcher"}
+    aria-label={app.activeAccount ? `Account: ${app.activeAccount.username}` : "Accounts"}
     onclick={() => (app.route = { name: "accounts" })}
   >
-    {#if app.activeAccount}
+    {#if app.activeAccount?.skin?.url}
+      <SkinFace url={app.activeAccount.skin.url} name={app.activeAccount.username} size={44} />
+    {:else if app.activeAccount}
       {app.activeAccount.username.slice(0, 1).toUpperCase()}
     {:else}
       <span class="icon">person</span>
@@ -69,8 +95,17 @@
     backdrop-filter: saturate(180%) blur(20px);
     border-right: 0.5px solid var(--separator);
   }
-  .mark { margin-bottom: 32px; }
-  .mark img { display: block; filter: drop-shadow(0 4px 8px rgb(0 0 0 / 0.25)); }
+  .mark {
+    appearance: none;
+    border: 0;
+    padding: 0;
+    background: none;
+    margin-bottom: 32px;
+    cursor: pointer;
+    border-radius: 12px;
+  }
+  .mark img { display: block; border-radius: 10px; filter: drop-shadow(0 4px 10px rgb(0 0 0 / 0.28)); }
+  .cmd { margin-bottom: 12px; }
   ul { position: relative; list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
   .pill {
     position: absolute;
@@ -119,6 +154,7 @@
   .avatar {
     appearance: none;
     border: 0;
+    padding: 0;
     width: 44px;
     height: 44px;
     border-radius: 50%;
@@ -130,5 +166,7 @@
     display: grid;
     place-items: center;
     cursor: pointer;
+    overflow: hidden;
   }
+  .avatar.has-skin { border-radius: 12px; background: transparent; }
 </style>

@@ -10,6 +10,7 @@
   {#each MATERIALS as m (m.id)}
     {@const selected = value === m.id}
     <button
+      type="button"
       class="swatch state"
       class:selected
       role="radio"

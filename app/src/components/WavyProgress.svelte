@@ -16,6 +16,8 @@
     }
     return d;
   });
+  const uid = $props.id();
+  const clipId = `wave-clip-${uid}`;
   const filled = $derived(value === null ? width * 0.35 : Math.max(0, Math.min(1, value)) * width);
 </script>
 
@@ -31,7 +33,7 @@
 >
   <svg {width} height={H} viewBox="0 0 {width} {H}">
     <defs>
-      <clipPath id="wave-clip">
+      <clipPath id={clipId}>
         <rect class="clip" x="0" y="0" width={filled} height={H} />
       </clipPath>
     </defs>
@@ -39,7 +41,7 @@
       <line class="track" x1={Math.min(width, filled + 8)} x2={width - 2} y1={H / 2} y2={H / 2} />
       <circle class="stop" cx={width - 2} cy={H / 2} r="2" />
     {/if}
-    <g clip-path="url(#wave-clip)">
+    <g clip-path="url(#{clipId})">
       <path class="wave" d={wave} />
     </g>
   </svg>

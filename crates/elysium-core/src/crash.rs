@@ -1,10 +1,44 @@
 //! Reads a crash log and explains, in plain words, what went wrong and how to fix it.
 
+use std::sync::LazyLock;
+
 use regex::Regex;
 use serde::Serialize;
 
 use crate::content::local::ModInfo;
 use crate::instance::Instance;
+
+static RE_INSTALL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"- Install ([A-Za-z0-9_\-]+), (?:any version|version)").expect("valid regex")
+});
+static RE_REQUIRES: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"requires (?:any version|version [^ ]+(?: or later)?) of (?:mod )?'([^']+)' \(([A-Za-z0-9_\-]+)\), which is missing")
+        .expect("valid regex")
+});
+static RE_FORGE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"Mod ID: '([A-Za-z0-9_\-]+)'.*Actual version: '\[MISSING\]'").expect("valid regex")
+});
+static RE_CLASS_VERSION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"class file version (\d+)").expect("valid regex"));
+static RE_MIXIN_MOD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:from mod|mixin config|in config) \[?([A-Za-z0-9_\-]+)").expect("valid regex")
+});
+static RE_SUSPECTED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"Suspected Mods?: (.+)").expect("valid regex"));
+static RE_PAREN_ID: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\(([A-Za-z0-9_\-]+)\)").expect("valid regex"));
+static RE_FRAME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s*at (?:(\S+)/)?([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+)\.[\w$<>]+\(")
+        .expect("valid regex")
+});
+static RE_MODULE_ID: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?:^|/)([a-z][a-z0-9_]*)@[^/]+$").expect("valid regex"));
+static RE_MIXIN_ID: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?:handler|redirect|modify[A-Za-z]*|wrap[A-Za-z]*|localvar|constant|inject)\$[a-zA-Z0-9]{3,}\$([a-z][a-z0-9_]*)\$",
+    )
+    .expect("valid regex")
+});
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -48,17 +82,14 @@ pub fn diagnose<S: AsRef<str>>(lines: &[S]) -> Option<Diagnosis> {
     let has = |needle: &str| text.iter().any(|l| l.contains(needle));
 
     // Missing dependencies (Fabric/Quilt). Newer loaders print "- Install <id>, ...".
-    let install =
-        Regex::new(r"- Install ([A-Za-z0-9_\-]+), (?:any version|version)").expect("valid regex");
-    let requires = Regex::new(r"requires (?:any version|version [^ ]+(?: or later)?) of (?:mod )?'([^']+)' \(([A-Za-z0-9_\-]+)\), which is missing").expect("valid regex");
     let mut missing: Vec<Fix> = Vec::new();
     for l in &text {
-        if let Some(c) = requires.captures(l) {
+        if let Some(c) = RE_REQUIRES.captures(l) {
             missing.push(Fix::InstallMod {
                 id: c[2].to_owned(),
                 name: c[1].to_owned(),
             });
-        } else if let Some(c) = install.captures(l) {
+        } else if let Some(c) = RE_INSTALL.captures(l) {
             missing.push(Fix::InstallMod {
                 id: c[1].to_owned(),
                 name: c[1].to_owned(),
@@ -66,10 +97,8 @@ pub fn diagnose<S: AsRef<str>>(lines: &[S]) -> Option<Diagnosis> {
         }
     }
     // Forge/NeoForge list mandatory dependencies with "[MISSING]".
-    let forge = Regex::new(r"Mod ID: '([A-Za-z0-9_\-]+)'.*Actual version: '\[MISSING\]'")
-        .expect("valid regex");
     for l in &text {
-        if let Some(c) = forge.captures(l) {
+        if let Some(c) = RE_FORGE.captures(l) {
             missing.push(Fix::InstallMod {
                 id: c[1].to_owned(),
                 name: c[1].to_owned(),
@@ -100,13 +129,12 @@ pub fn diagnose<S: AsRef<str>>(lines: &[S]) -> Option<Diagnosis> {
         );
     }
 
-    let class_version = Regex::new(r"class file version (\d+)").expect("valid regex");
     if has("UnsupportedClassVersionError")
         || has("has been compiled by a more recent version of the Java Runtime")
     {
         let major = text
             .iter()
-            .find_map(|l| class_version.captures(l))
+            .find_map(|l| RE_CLASS_VERSION.captures(l))
             .and_then(|c| c[1].parse::<u32>().ok())
             .map(|v| v.saturating_sub(44));
         return d(
@@ -124,7 +152,9 @@ pub fn diagnose<S: AsRef<str>>(lines: &[S]) -> Option<Diagnosis> {
     if has("DuplicateModsFoundException")
         || has("Found duplicate mods")
         || has("Duplicate mods found")
-        || has("Mod ID '") && has("has multiple")
+        || text
+            .iter()
+            .any(|l| l.contains("Mod ID '") && l.contains("has multiple"))
     {
         return d(
             "The same mod is installed twice",
@@ -133,12 +163,10 @@ pub fn diagnose<S: AsRef<str>>(lines: &[S]) -> Option<Diagnosis> {
         );
     }
 
-    let mixin_mod = Regex::new(r"(?:from mod|mixin config|in config) \[?([A-Za-z0-9_\-]+)")
-        .expect("valid regex");
     if has("Mixin apply failed") || has("MixinApplyError") || has("MixinTransformerError") {
         let name = text
             .iter()
-            .find_map(|l| mixin_mod.captures(l))
+            .find_map(|l| RE_MIXIN_MOD.captures(l))
             .map(|c| c[1].trim_end_matches(".mixins").to_owned());
         return d(
             "A mod couldn't load into the game",
@@ -221,7 +249,13 @@ fn crash_report(instance: &Instance, lines: &[String]) -> Option<Vec<String>> {
         std::fs::read_dir(&dir)
             .ok()?
             .flatten()
-            .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+            .filter_map(|e| {
+                let p = e.path();
+                if !p.is_file() {
+                    return None;
+                }
+                Some((e.metadata().ok()?.modified().ok()?, p))
+            })
             .filter(|(t, _)| t.elapsed().is_ok_and(|a| a.as_secs() < 120))
             .max_by_key(|(t, _)| *t)
             .map(|(_, p)| p)
@@ -244,16 +278,6 @@ pub fn blame<S: AsRef<str>>(lines: &[S], mods: &[ModInfo]) -> Option<Diagnosis> 
         .unwrap_or(0);
     let text = &text[start..];
 
-    let suspected = Regex::new(r"Suspected Mods?: (.+)").expect("valid regex");
-    let paren_id = Regex::new(r"\(([A-Za-z0-9_\-]+)\)").expect("valid regex");
-    let frame =
-        Regex::new(r"^\s*at (?:(\S+)/)?([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+)\.[\w$<>]+\(")
-            .expect("valid regex");
-    let module_id = Regex::new(r"(?:^|/)([a-z][a-z0-9_]*)@[^/]+$").expect("valid regex");
-    let mixin_id = Regex::new(
-        r"(?:handler|redirect|modify[A-Za-z]*|wrap[A-Za-z]*|localvar|constant|inject)\$[a-zA-Z0-9]{3,}\$([a-z][a-z0-9_]*)\$",
-    )
-    .expect("valid regex");
     const NOT_MODS: &[&str] = &[
         "minecraft",
         "neoforge",
@@ -267,10 +291,10 @@ pub fn blame<S: AsRef<str>>(lines: &[S], mods: &[ModInfo]) -> Option<Diagnosis> 
 
     let mut culprit: Option<&ModInfo> = None;
     for l in text {
-        if let Some(c) = suspected.captures(l)
+        if let Some(c) = RE_SUSPECTED.captures(l)
             && !c[1].trim().eq_ignore_ascii_case("none")
         {
-            culprit = paren_id
+            culprit = RE_PAREN_ID
                 .captures_iter(&c[1])
                 .find_map(|id| ModInfo::by_id(mods, &id[1]))
                 .or_else(|| {
@@ -290,12 +314,14 @@ pub fn blame<S: AsRef<str>>(lines: &[S], mods: &[ModInfo]) -> Option<Diagnosis> 
         let ordered = text[cause..].iter().chain(text[..cause].iter());
         let mut by_package = None;
         for l in ordered {
-            let Some(f) = frame.captures(l) else { continue };
+            let Some(f) = RE_FRAME.captures(l) else {
+                continue;
+            };
             let by_id = f
                 .get(1)
-                .and_then(|m| module_id.captures(m.as_str()))
+                .and_then(|m| RE_MODULE_ID.captures(m.as_str()))
                 .map(|c| c[1].to_owned())
-                .or_else(|| mixin_id.captures(l).map(|c| c[1].to_owned()))
+                .or_else(|| RE_MIXIN_ID.captures(l).map(|c| c[1].to_owned()))
                 .filter(|id| !NOT_MODS.contains(&id.as_str()))
                 .and_then(|id| ModInfo::by_id(mods, &id));
             if let Some(m) = by_id {

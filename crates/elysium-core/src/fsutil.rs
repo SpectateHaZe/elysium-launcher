@@ -1,10 +1,13 @@
 //! Small filesystem helpers.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::error::{Error, IoContext, Result};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Serialises `value` to `path` atomically (write to a sibling temp file, then rename),
 /// so a crash never leaves a truncated config behind.
@@ -20,9 +23,19 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).at(parent)?;
     }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, data).at(&tmp)?;
-    std::fs::rename(&tmp, path).at(path)
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}.{seq}.tmp", std::process::id()));
+    let tmp = path.with_file_name(name);
+    if let Err(e) = std::fs::write(&tmp, data).at(&tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path).at(path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Reads JSON from `path`; `Ok(None)` if the file does not exist.
@@ -47,6 +60,14 @@ pub fn hex(bytes: &[u8]) -> String {
         let _ = write!(out, "{b:02x}");
     }
     out
+}
+
+/// SHA-1 of an in-memory byte slice, hex encoded.
+pub fn sha1_bytes(data: &[u8]) -> String {
+    use sha1::{Digest, Sha1};
+    let mut hasher = Sha1::new();
+    hasher.update(data);
+    hex(&hasher.finalize())
 }
 
 /// SHA-1 of a file, hex encoded.

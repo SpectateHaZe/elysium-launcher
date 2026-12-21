@@ -41,9 +41,14 @@ impl SecretStore {
         {
             return Some(v.clone());
         }
-        keyring::Entry::new(SERVICE, key)
+        let val = keyring::Entry::new(SERVICE, key)
             .and_then(|e| e.get_password())
-            .ok()
+            .ok()?;
+        self.memory
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.to_owned(), val.clone());
+        Some(val)
     }
 
     pub fn delete(&self, key: &str) {

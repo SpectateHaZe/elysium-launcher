@@ -51,6 +51,8 @@ pub struct LogEntry {
 pub struct LogBuffer {
     lines: VecDeque<LogEntry>,
     next_seq: u64,
+    cached_diag_seq: u64,
+    cached_diag: Option<elysium_core::crash::Diagnosis>,
 }
 
 impl LogBuffer {
@@ -98,6 +100,17 @@ impl LogBuffer {
 
     pub fn clear(&mut self) {
         self.lines.clear();
+        self.cached_diag_seq = self.next_seq;
+        self.cached_diag = None;
+    }
+
+    /// Cached live diagnosis: only re-scans the tail when new log lines have arrived.
+    pub fn live_diagnosis(&mut self) -> Option<elysium_core::crash::Diagnosis> {
+        if self.cached_diag_seq != self.next_seq {
+            self.cached_diag_seq = self.next_seq;
+            self.cached_diag = elysium_core::crash::diagnose(&self.tail(600));
+        }
+        self.cached_diag.clone()
     }
 }
 
@@ -132,10 +145,10 @@ pub type Sessions = Mutex<HashMap<String, Session>>;
 pub fn view(session: &Session) -> SessionView {
     let (done, total) = session.progress.counts();
     let phase = session.phase();
-    let logs = session.logs.lock().unwrap_or_else(|e| e.into_inner());
+    let mut logs = session.logs.lock().unwrap_or_else(|e| e.into_inner());
     let diagnosis = match &phase {
         Phase::Crashed { diagnosis, .. } => diagnosis.clone(),
-        Phase::Running { .. } => elysium_core::crash::diagnose(&logs.tail(600)),
+        Phase::Running { .. } => logs.live_diagnosis(),
         _ => None,
     };
     SessionView {

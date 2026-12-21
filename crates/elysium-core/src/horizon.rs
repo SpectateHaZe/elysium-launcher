@@ -89,9 +89,10 @@ pub fn parse_nightly_version(refs: &str) -> Option<String> {
         }
     }
     let nightly = nightly?;
+    let short = nightly.get(..7).unwrap_or(&nightly);
     let (_, rest) = sources
         .into_iter()
-        .find(|(sha, rest)| *sha == nightly || rest.ends_with(&nightly[..7]))?;
+        .find(|(sha, rest)| *sha == nightly || rest.ends_with(short))?;
     Some(format!("nightly-{rest}"))
 }
 
@@ -208,6 +209,8 @@ pub async fn install_latest(paths: &Paths, http: &Http, progress: Arc<Progress>)
 
     progress.set_stage(format!("Downloading Horizon {version}"), 0);
     let download = root(paths).join("downloads").join(archive_name);
+    // Remove any leftover download from an older nightly so `Verify::Size` never skips it.
+    let _ = std::fs::remove_file(&download);
     http.download_all(
         vec![DownloadTask::new(
             format!("{base}/{archive_name}"),
@@ -218,10 +221,23 @@ pub async fn install_latest(paths: &Paths, http: &Http, progress: Arc<Progress>)
         Arc::clone(&progress),
     )
     .await?;
-    let actual = {
-        let data = std::fs::read(&download).at(&download)?;
-        fsutil::hex(&sha2::Sha256::digest(&data))
-    };
+    let download_hash = download.clone();
+    let actual = tokio::task::spawn_blocking(move || -> Result<String> {
+        use std::io::Read;
+        let mut f = std::fs::File::open(&download_hash).at(&download_hash)?;
+        let mut hasher = sha2::Sha256::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = f.read(&mut buf).at(&download_hash)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        Ok(fsutil::hex(&hasher.finalize()))
+    })
+    .await
+    .map_err(|e| Error::Invalid(format!("checksum task failed: {e}")))??;
     if actual != expected {
         let _ = std::fs::remove_file(&download);
         return Err(Error::Checksum {
@@ -524,14 +540,47 @@ pub async fn ensure_prepared(
         .kill_on_drop(true);
     hide_console(&mut cmd);
     let mut child = cmd.spawn().at(&prepare)?;
+    // Drain stderr concurrently so the child can never deadlock on a full OS pipe buffer.
+    let stderr_task = child.stderr.take().map(|err| {
+        tokio::spawn(async move {
+            let mut reader = tokio::io::BufReader::new(err);
+            let mut tail = Vec::new();
+            let mut buf = Vec::new();
+            loop {
+                buf.clear();
+                match reader.read_until(b'\n', &mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let line = String::from_utf8_lossy(&buf).trim().to_owned();
+                        if !line.is_empty() {
+                            if tail.len() >= 10 {
+                                tail.remove(0);
+                            }
+                            tail.push(line);
+                        }
+                    }
+                }
+            }
+            tail
+        })
+    });
     let mut last_error = None;
     if let Some(out) = child.stdout.take() {
         let mut lines = tokio::io::BufReader::new(out).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
+        loop {
+            let next =
+                tokio::time::timeout(std::time::Duration::from_millis(250), lines.next_line())
+                    .await;
             if progress.is_cancelled() {
                 let _ = child.start_kill();
+                let _ = child.wait().await;
                 return Err(Error::Cancelled);
             }
+            let line = match next {
+                Ok(Ok(Some(l))) => l,
+                Ok(Ok(None)) | Ok(Err(_)) => break,
+                Err(_) => continue,
+            };
             let Ok(v) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
@@ -546,10 +595,16 @@ pub async fn ensure_prepared(
         }
     }
     let status = child.wait().await.at(&prepare)?;
+    let stderr_tail = match stderr_task {
+        Some(t) => t.await.unwrap_or_default(),
+        None => Vec::new(),
+    };
     if !status.success() {
+        let detail = last_error
+            .or_else(|| (!stderr_tail.is_empty()).then(|| stderr_tail.join(" | ")))
+            .unwrap_or_else(|| status.to_string());
         return Err(Error::Invalid(format!(
-            "Horizon couldn't prepare the game files: {}",
-            last_error.unwrap_or_else(|| status.to_string())
+            "Horizon couldn't prepare the game files: {detail}"
         )));
     }
     Ok(output)

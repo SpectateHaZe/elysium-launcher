@@ -222,21 +222,30 @@ impl ContentService {
             extract_overrides(&mut archive, pack, "overrides", &game_dir)?;
             extract_overrides(&mut archive, pack, "client-overrides", &game_dir)?;
 
-            // Fill in project names and ids so updates and the content list work.
+            // Fill in project names, icons and ids so updates and the content list work.
             let hashes: Vec<String> = entries.iter().filter_map(|e| e.sha1.clone()).collect();
             if let Ok(known) = self.modrinth.versions_by_hash(&hashes).await {
+                let mut pids = Vec::new();
                 for e in &mut entries {
                     if let Some(v) = e.sha1.as_ref().and_then(|h| known.get(h)) {
                         e.project_id = Some(v.project_id.clone());
                         e.version_id = Some(v.id.clone());
                         e.version_number = Some(v.version_number.clone());
-                        e.title = v
-                            .name
-                            .split(' ')
-                            .next()
-                            .filter(|_| false)
-                            .map(str::to_owned)
-                            .unwrap_or(e.title.clone());
+                        pids.push(v.project_id.clone());
+                    }
+                }
+                pids.sort();
+                pids.dedup();
+                if let Ok(projects) = self.modrinth.projects_by_id(&pids).await {
+                    for e in &mut entries {
+                        if let Some(pid) = e.project_id.as_deref()
+                            && let Some((title, icon)) = projects.get(pid)
+                        {
+                            e.title = title.clone();
+                            if icon.is_some() {
+                                e.icon_url = icon.clone();
+                            }
+                        }
                     }
                 }
             }
@@ -382,6 +391,19 @@ impl ContentService {
                 .into_iter()
                 .map(|m| (m.id, m))
                 .collect();
+            let blocked_hashes: Vec<String> = files
+                .iter()
+                .filter(|f| f.download_url.is_none())
+                .filter_map(|f| f.sha1().map(str::to_ascii_lowercase))
+                .collect();
+            let mirrors = if blocked_hashes.is_empty() {
+                HashMap::new()
+            } else {
+                self.modrinth
+                    .versions_by_hash(&blocked_hashes)
+                    .await
+                    .unwrap_or_default()
+            };
             let mut tasks = Vec::new();
             let mut entries = Vec::new();
             let mut manual = Vec::new();
@@ -396,7 +418,7 @@ impl ContentService {
                     kind.folder()
                 };
                 let rel = format!("{folder}/{}", f.file_name);
-                let entry = ContentEntry {
+                let mut entry = ContentEntry {
                     file: rel.clone(),
                     kind,
                     source: Some(Source::CurseForge),
@@ -410,10 +432,23 @@ impl ContentService {
                 };
                 let url = match &f.download_url {
                     Some(u) => Some(u.clone()),
-                    None => self.modrinth_mirror(f.sha1()).await,
+                    None => f.sha1().and_then(|sha1| {
+                        let lower = sha1.to_ascii_lowercase();
+                        mirrors
+                            .get(&lower)?
+                            .files
+                            .iter()
+                            .find(|mf| {
+                                mf.sha1
+                                    .as_deref()
+                                    .is_some_and(|s| s.eq_ignore_ascii_case(&lower))
+                            })
+                            .and_then(|mf| mf.url.clone())
+                    }),
                 };
                 match url {
                     Some(url) => {
+                        entry.url = Some(url.clone());
                         tasks.push(
                             DownloadTask::new(&url, safe_join(&instance.game_dir(), &rel)?)
                                 .sha1(entry.sha1.clone())
@@ -537,59 +572,103 @@ pub fn export_mrpack(instance: &Instance, out: &Path) -> Result<()> {
         dependencies: deps,
     };
 
-    let file = std::fs::File::create(out).at(out)?;
-    let mut zip = zip::ZipWriter::new(file);
-    let opts = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated);
-    let zerr = |e: zip::result::ZipError| Error::Zip {
-        path: out.to_owned(),
-        source: e,
-    };
-    zip.start_file("modrinth.index.json", opts).map_err(zerr)?;
-    zip.write_all(
-        &serde_json::to_vec_pretty(&mr).map_err(|source| Error::Json {
-            context: "index".into(),
-            source,
-        })?,
-    )
-    .at(out)?;
-    // Overrides: player content and configs, but not worlds, logs or caches.
-    const SKIP: &[&str] = &[
-        "saves",
-        "logs",
-        "crash-reports",
-        "screenshots",
-        "natives",
-        ".fabric",
-        ".cache",
-        "downloads",
-    ];
-    let mut stack = vec![game_dir.clone()];
-    while let Some(dir) = stack.pop() {
-        let Ok(read) = std::fs::read_dir(&dir) else {
-            continue;
+    let tmp = out.with_extension("mrpack.partial");
+    let write_res = (|| -> Result<()> {
+        let file = std::fs::File::create(&tmp).at(&tmp)?;
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        let zerr = |e: zip::result::ZipError| Error::Zip {
+            path: out.to_owned(),
+            source: e,
         };
-        for entry in read.flatten() {
-            let path = entry.path();
-            let rel = path
-                .strip_prefix(&game_dir)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .replace('\\', "/");
-            if SKIP.iter().any(|s| rel == *s) || referenced.contains(&rel) {
+        zip.start_file("modrinth.index.json", opts).map_err(zerr)?;
+        zip.write_all(
+            &serde_json::to_vec_pretty(&mr).map_err(|source| Error::Json {
+                context: "index".into(),
+                source,
+            })?,
+        )
+        .at(&tmp)?;
+        // Overrides: player content and configs, never worlds, personal settings, or caches.
+        const SKIP_DIRS: &[&str] = &[
+            "saves",
+            "logs",
+            "crash-reports",
+            "screenshots",
+            "natives",
+            ".fabric",
+            ".cache",
+            "downloads",
+            "backups",
+            "journeymap",
+            "xaero",
+            "XaeroWaypoints",
+            "XaeroWorldMap",
+            "schematics",
+        ];
+        const SKIP_FILES: &[&str] = &[
+            "options.txt",
+            "optionsof.txt",
+            "optionsshaders.txt",
+            "servers.dat",
+            "usercache.json",
+            "usernamecache.json",
+            "realms_persistence.json",
+            "command_history.txt",
+            "launcher_profiles.json",
+        ];
+        let out_canon = std::fs::canonicalize(out).ok();
+        let tmp_canon = std::fs::canonicalize(&tmp).ok();
+        let mut stack = vec![game_dir.clone()];
+        while let Some(dir) = stack.pop() {
+            let Ok(read) = std::fs::read_dir(&dir) else {
                 continue;
-            }
-            if path.is_dir() {
-                stack.push(path);
-            } else {
-                zip.start_file(format!("overrides/{rel}"), opts)
-                    .map_err(zerr)?;
-                zip.write_all(&std::fs::read(&path).at(&path)?).at(out)?;
+            };
+            for entry in read.flatten() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
+                let path = entry.path();
+                if let Ok(canon) = std::fs::canonicalize(&path)
+                    && (out_canon.as_ref() == Some(&canon) || tmp_canon.as_ref() == Some(&canon))
+                {
+                    continue;
+                }
+                let rel = path
+                    .strip_prefix(&game_dir)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let top = rel.split('/').next().unwrap_or("");
+                if SKIP_DIRS.iter().any(|s| s.eq_ignore_ascii_case(top))
+                    || (!rel.contains('/')
+                        && SKIP_FILES.iter().any(|s| s.eq_ignore_ascii_case(top)))
+                    || referenced.contains(&rel)
+                {
+                    continue;
+                }
+                if ft.is_dir() {
+                    stack.push(path);
+                } else if ft.is_file() {
+                    zip.start_file(format!("overrides/{rel}"), opts)
+                        .map_err(zerr)?;
+                    let mut f = std::fs::File::open(&path).at(&path)?;
+                    std::io::copy(&mut f, &mut zip).at(&tmp)?;
+                }
             }
         }
+        zip.finish().map_err(zerr)?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
-    zip.finish().map_err(zerr)?;
-    Ok(())
+    std::fs::rename(&tmp, out).at(out)
 }
 
 #[cfg(test)]

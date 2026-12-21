@@ -38,7 +38,7 @@
 }
 
 /* Only animate colour changes after the first theme is applied (see App.svelte). */
-:root.theme-ready {
+:root.theme-ready:not([data-theme-preview="true"]) {
   transition:
     --bg var(--theme-shift) var(--ease),
     --card var(--theme-shift) var(--ease),
@@ -163,8 +163,8 @@ html, body {
 .btn.tonal { background: var(--fill); color: var(--label); }
 .btn.outlined { background: var(--fill); color: var(--label); }
 .btn.text { padding: 0 12px; }
-.btn.danger { color: #ff3b30; }
-.btn.danger.filled { background: #ff3b30; color: #fff; }
+.btn.danger { color: var(--danger, #ff3b30); }
+.btn.danger.filled { background: var(--danger, #ff3b30); color: #fff; }
 .btn.xl { height: 56px; padding: 0 34px 0 28px; font-size: 19px; font-weight: 720; gap: 10px; }
 .btn.xl .icon { font-size: 28px; margin-left: 0; }
 
@@ -349,7 +349,7 @@ html, body {
   transition: background-color 200ms var(--ease), box-shadow 200ms var(--ease);
 }
 .segmented button[aria-pressed="true"] { background: var(--card); box-shadow: 0 3px 8px rgb(0 0 0 / 0.12), 0 0 0 0.5px rgb(0 0 0 / 0.04); }
-:root[data-theme="dark"] .segmented button[aria-pressed="true"] { background: #636366; }
+:root[data-theme="dark"] .segmented button[aria-pressed="true"] { background: var(--fill-strong); }
 .segmented .icon { font-size: 18px; }
 
 /* Inset grouped lists (settings, accounts). */

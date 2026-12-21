@@ -1,23 +1,29 @@
-//! Synced packs. The owner shares an instance straight from their PC; friends join with a
-//! share code and get the owner's mods and configs before every launch.
+//! Synced packs & Co-op building.
 //!
-//! The owner's launcher runs a small HTTP server on [`PORT`]. It serves a manifest of the
-//! instance's files and the files themselves, behind a random token that is part of the
-//! share code. Mods with a public download (Modrinth, CurseForge CDN) are fetched from
-//! there; everything else comes from the owner's PC.
+//! The host shares an instance straight from their PC over a small HTTP server on [`PORT`].
+//! - **Play together (read-only)**: friends join with a share code and pull the host's mods
+//!   and configs before every launch.
+//! - **Co-op building (read-write)**: modpack developers share a co-op builder code with
+//!   teammates so they can add, toggle, or delete mods and edit configs live on the host.
+//!   Mods with a public download (Modrinth, CurseForge CDN) are fetched from CDN on sync;
+//!   everything else (including custom dev JARs and configs) transfers directly between peers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::broadcast;
 
-use crate::content::install::{ContentEntry, ContentIndex};
+use crate::configs::{self, ConfigContent, MAX_CONFIG_BYTES};
+use crate::content::install::{self as content_install, ContentEntry, ContentIndex};
 use crate::error::{Error, IoContext, Result};
 use crate::fsutil;
 use crate::http::{DownloadTask, Http, Verify};
@@ -28,6 +34,10 @@ use crate::progress::Progress;
 pub const PORT: u16 = 47630;
 const SHARE_FILE: &str = "share.json";
 const SYNC_FILE: &str = "sync.json";
+const MAX_HEADER_BYTES: usize = 32 * 1024;
+const MAX_JSON_BODY_BYTES: usize = 256 * 1024;
+const MAX_MOD_UPLOAD_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_EVENTS_PER_INSTANCE: usize = 100;
 
 /// Top-level folders that are the player's own, never synced.
 const SKIP_DIRS: &[&str] = &[
@@ -64,6 +74,102 @@ const PUBLIC_HOSTS: &[&str] = &[
     "mediafilez.forgecdn.net",
 ];
 
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ShareRole {
+    #[default]
+    ReadOnly,
+    Coop,
+}
+
+fn is_read_only_role(role: &ShareRole) -> bool {
+    *role == ShareRole::ReadOnly
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoopPermissions {
+    #[serde(default = "default_true")]
+    pub allow_mods: bool,
+    #[serde(default = "default_true")]
+    pub allow_configs: bool,
+}
+
+impl Default for CoopPermissions {
+    fn default() -> Self {
+        Self {
+            allow_mods: true,
+            allow_configs: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CoopAction {
+    Added,
+    Updated,
+    Removed,
+    Enabled,
+    Disabled,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoopEvent {
+    pub seq: u64,
+    pub at: DateTime<Utc>,
+    pub instance_id: String,
+    pub actor: String,
+    pub action: CoopAction,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoopStatus {
+    pub rev: u64,
+    pub fingerprint: String,
+    pub name: String,
+    pub game_version: String,
+    pub loader: ModLoader,
+    pub loader_version: Option<String>,
+    pub permissions: CoopPermissions,
+    pub events: Vec<CoopEvent>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoopGuestStatus {
+    pub online: bool,
+    pub behind: bool,
+    pub actor: String,
+    pub host_name: String,
+    pub status: Option<CoopStatus>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoopHostConfig {
+    pub token: String,
+    pub permissions: CoopPermissions,
+    pub custom_addr: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "lowercase")]
+pub enum ConfigSaveOutcome {
+    Saved {
+        file: ConfigContent,
+    },
+    Conflict {
+        current_sha1: String,
+        current_content: Option<String>,
+    },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SyncFile {
     pub path: String,
@@ -87,6 +193,9 @@ pub struct SyncManifest {
     /// SHA-1 of the instance's picture, if it has one.
     #[serde(default)]
     pub icon: Option<String>,
+    /// Fast metadata fingerprint of the host's syncable files at manifest time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
 }
 
 /// What friends paste to join: where the owner's PC is and the pack's token.
@@ -96,6 +205,8 @@ pub struct ShareCode {
     pub addrs: Vec<String>,
     pub token: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "is_read_only_role")]
+    pub role: ShareRole,
 }
 
 impl ShareCode {
@@ -114,17 +225,67 @@ impl ShareCode {
             .decode(body)
             .map_err(|_| bad())?;
         let code: Self = serde_json::from_slice(&json).map_err(|_| bad())?;
-        if code.addrs.is_empty() || code.token.len() < 16 {
+        if code.addrs.is_empty()
+            || code.token.len() < 16
+            || !code
+                .token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            || code.addrs.iter().any(|a| !valid_addr(a))
+        {
             return Err(bad());
         }
         Ok(code)
     }
 }
 
-/// The owner's side of a shared instance.
+pub fn valid_addr(addr: &str) -> bool {
+    !addr.is_empty()
+        && !addr.contains(['/', '\\', '@', '?', '#', ' ', '\t', '\r', '\n'])
+        && url::Url::parse(&format!("http://{addr}")).is_ok_and(|u| {
+            u.host_str().is_some()
+                && u.port().is_some()
+                && u.username().is_empty()
+                && u.path() == "/"
+        })
+}
+
+/// Normalizes an optional custom host or `host:port` (appending [`PORT`] if omitted).
+pub fn normalize_custom_addr(raw: Option<&str>) -> Result<Option<String>> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let s = s
+        .strip_prefix("http://")
+        .or_else(|| s.strip_prefix("https://"))
+        .unwrap_or(s)
+        .trim_end_matches('/');
+    let with_port = if s.contains(':') {
+        s.to_owned()
+    } else {
+        format!("{s}:{PORT}")
+    };
+    if !valid_addr(&with_port) {
+        return Err(Error::Invalid(format!(
+            "invalid address '{s}'. Use host:port (for example 100.64.0.1:{PORT})."
+        )));
+    }
+    Ok(Some(with_port))
+}
+
+/// The owner's side of a shared / co-op instance.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ShareState {
+    #[serde(default)]
     token: String,
+    #[serde(default = "default_true")]
+    read_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    coop_token: Option<String>,
+    #[serde(default)]
+    coop: CoopPermissions,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    custom_addr: Option<String>,
 }
 
 /// A friend's side: where the pack comes from and what the last sync put in place.
@@ -137,23 +298,237 @@ struct SyncState {
     /// SHA-1 of the owner's picture as of the last sync.
     #[serde(default)]
     icon: Option<String>,
+    /// Display name sent as `X-Actor` for co-op edits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    actor: Option<String>,
+    /// Host fingerprint observed on the last sync or push.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_fingerprint: Option<String>,
+}
+
+/// Shared runtime state for the sync & co-op server: hash cache + live activity stream.
+pub struct CoopHub {
+    cache: HashCache,
+    seq: AtomicU64,
+    events: Mutex<HashMap<String, VecDeque<CoopEvent>>>,
+    tx: broadcast::Sender<CoopEvent>,
+}
+
+impl Default for CoopHub {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CoopHub {
+    pub fn new() -> Self {
+        let (tx, _) = broadcast::channel(256);
+        Self {
+            cache: HashCache::default(),
+            seq: AtomicU64::new(1),
+            events: Mutex::new(HashMap::new()),
+            tx,
+        }
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<CoopEvent> {
+        self.tx.subscribe()
+    }
+
+    pub fn rev(&self) -> u64 {
+        self.seq.load(Ordering::Relaxed)
+    }
+
+    pub fn record(
+        &self,
+        instance_id: impl Into<String>,
+        actor: impl Into<String>,
+        action: CoopAction,
+        path: impl Into<String>,
+        detail: Option<String>,
+    ) -> CoopEvent {
+        let instance_id = instance_id.into();
+        let event = CoopEvent {
+            seq: self.seq.fetch_add(1, Ordering::Relaxed),
+            at: Utc::now(),
+            instance_id: instance_id.clone(),
+            actor: sanitize_actor(&actor.into()),
+            action,
+            path: path.into(),
+            detail,
+        };
+        let mut map = self.events.lock().unwrap_or_else(|e| e.into_inner());
+        let list = map.entry(instance_id).or_default();
+        list.push_back(event.clone());
+        while list.len() > MAX_EVENTS_PER_INSTANCE {
+            list.pop_front();
+        }
+        let _ = self.tx.send(event.clone());
+        event
+    }
+
+    pub fn events_for(&self, instance_id: &str) -> Vec<CoopEvent> {
+        self.events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(instance_id)
+            .map(|q| q.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+}
+
+fn sanitize_actor(raw: &str) -> String {
+    let clean: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(32)
+        .collect();
+    if clean.is_empty() {
+        "Friend".into()
+    } else {
+        clean
+    }
 }
 
 /// Whether a path (relative to the game folder, `/`-separated) belongs in a synced pack.
 pub fn syncable(rel: &str) -> bool {
-    let mut parts = rel.split('/');
-    let Some(first) = parts.next() else {
-        return false;
-    };
-    let nested = parts.next().is_some();
-    if rel.is_empty() || rel.starts_with('/') || rel.split('/').any(|p| p == ".." || p.is_empty()) {
+    if rel.is_empty() || rel.starts_with('/') || rel.contains(['\\', ':', '\0']) {
         return false;
     }
+    let parts: Vec<&str> = rel.split('/').collect();
+    if parts
+        .iter()
+        .any(|p| p.is_empty() || *p == "." || *p == "..")
+    {
+        return false;
+    }
+    let first = parts[0];
+    let nested = parts.len() > 1;
+    let is_skip_dir = SKIP_DIRS.iter().any(|s| s.eq_ignore_ascii_case(first));
     if nested {
-        !SKIP_DIRS.contains(&first)
+        !is_skip_dir
     } else {
-        !SKIP_FILES.contains(&first) && !SKIP_DIRS.contains(&first) && !first.ends_with(".part")
+        !is_skip_dir
+            && !SKIP_FILES.iter().any(|s| s.eq_ignore_ascii_case(first))
+            && !first.to_ascii_lowercase().ends_with(".part")
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CoopTargetKind {
+    ModOrPack,
+    Config,
+}
+
+/// Classifies whether `rel` is allowed to be written/deleted by a Co-op editor.
+fn classify_coop_path(rel: &str) -> Result<CoopTargetKind> {
+    if !syncable(rel) {
+        return Err(Error::Invalid(format!("cannot modify {rel} over co-op")));
+    }
+    if let Some(rest) = rel.strip_prefix("mods/") {
+        if rest.contains('/') || rest.is_empty() {
+            return Err(Error::Invalid(format!("invalid mod path: {rel}")));
+        }
+        let base = rest.strip_suffix(".disabled").unwrap_or(rest);
+        if !base.to_ascii_lowercase().ends_with(".jar") {
+            return Err(Error::Invalid("mods must be .jar files".into()));
+        }
+        return Ok(CoopTargetKind::ModOrPack);
+    }
+    if let Some(rest) = rel
+        .strip_prefix("resourcepacks/")
+        .or_else(|| rel.strip_prefix("shaderpacks/"))
+    {
+        if rest.contains('/') || rest.is_empty() {
+            return Err(Error::Invalid(format!("invalid pack path: {rel}")));
+        }
+        let base = rest.strip_suffix(".disabled").unwrap_or(rest);
+        if !base.to_ascii_lowercase().ends_with(".zip") {
+            return Err(Error::Invalid(
+                "resource packs and shaders must be .zip files".into(),
+            ));
+        }
+        return Ok(CoopTargetKind::ModOrPack);
+    }
+    configs::validate_path(rel)?;
+    Ok(CoopTargetKind::Config)
+}
+
+/// Fast metadata-only fingerprint of an instance's syncable state (no file content reads).
+/// Changes whenever any mod/config/icon/version changes, including external edits on disk.
+pub fn fast_fingerprint(instance: &Instance) -> String {
+    use sha1::{Digest, Sha1};
+    let mut rows = Vec::new();
+    let game_dir = instance.game_dir();
+    let mut stack = vec![game_dir.clone()];
+    while let Some(dir) = stack.pop() {
+        let Ok(read) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in read.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            let rel = path
+                .strip_prefix(&game_dir)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if ft.is_dir() {
+                if syncable(&format!("{rel}/x")) {
+                    stack.push(path);
+                }
+                continue;
+            }
+            if !ft.is_file() || !syncable(&rel) {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else { continue };
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos());
+            rows.push(format!("{rel}|{}|{mtime}", meta.len()));
+        }
+    }
+    rows.sort();
+    let mut hasher = Sha1::new();
+    hasher.update(instance.config.game_version.as_bytes());
+    hasher.update(b"|");
+    hasher.update(instance.config.loader.name().as_bytes());
+    hasher.update(b"|");
+    hasher.update(
+        instance
+            .config
+            .loader_version
+            .as_deref()
+            .unwrap_or("")
+            .as_bytes(),
+    );
+    hasher.update(b"|");
+    if let Some(icon) = instance.icon_path()
+        && let Ok(meta) = std::fs::metadata(&icon)
+    {
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        hasher.update(format!("icon|{}|{mtime}\n", meta.len()).as_bytes());
+    }
+    for row in rows {
+        hasher.update(row.as_bytes());
+        hasher.update(b"\n");
+    }
+    fsutil::hex(&hasher.finalize())
 }
 
 /// Remembers file hashes between manifest requests so only changed files are re-read.
@@ -201,17 +576,23 @@ pub fn build_manifest(instance: &Instance, cache: &HashCache) -> Result<SyncMani
                 .unwrap_or(&path)
                 .to_string_lossy()
                 .replace('\\', "/");
-            let Ok(meta) = entry.metadata() else { continue };
-            if meta.is_dir() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
                 // Checked with a placeholder child so skipped folders aren't walked.
                 if syncable(&format!("{rel}/x")) {
                     stack.push(path);
                 }
                 continue;
             }
-            if !syncable(&rel) {
+            if !ft.is_file() || !syncable(&rel) {
                 continue;
             }
+            let Ok(meta) = entry.metadata() else { continue };
             let sha1 = cache.sha1(&path, &meta)?;
             // An entry matches the file whether or not the owner disabled it.
             let key = rel.strip_suffix(".disabled").unwrap_or(&rel);
@@ -233,6 +614,7 @@ pub fn build_manifest(instance: &Instance, cache: &HashCache) -> Result<SyncMani
                 .any(|f| f.path.strip_suffix(".disabled").unwrap_or(&f.path) == e.file)
         })
         .collect();
+    let fingerprint = Some(fast_fingerprint(instance));
     Ok(SyncManifest {
         name: instance.config.name.clone(),
         game_version: instance.config.game_version.clone(),
@@ -244,6 +626,7 @@ pub fn build_manifest(instance: &Instance, cache: &HashCache) -> Result<SyncMani
         },
         files,
         entries,
+        fingerprint,
     })
 }
 
@@ -253,46 +636,138 @@ fn public_url(url: &str) -> bool {
     })
 }
 
-// ---- Owner side ----
-
-/// The instance's share token, creating one the first time it's shared.
-pub fn start_sharing(instance: &Instance) -> Result<String> {
-    let path = instance.dir.join(SHARE_FILE);
-    if let Some(s) = fsutil::read_json::<ShareState>(&path)? {
-        return Ok(s.token);
-    }
-    let token = format!(
+fn new_token() -> String {
+    format!(
         "{}{}",
         uuid::Uuid::new_v4().simple(),
         uuid::Uuid::new_v4().simple()
-    );
-    fsutil::write_json_atomic(
-        &path,
-        &ShareState {
-            token: token.clone(),
-        },
-    )?;
-    Ok(token)
+    )
 }
 
-/// Stops sharing. Old share codes stop working; sharing again makes a new one.
-pub fn stop_sharing(instance: &Instance) -> Result<()> {
-    let path = instance.dir.join(SHARE_FILE);
-    match std::fs::remove_file(&path) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e).at(&path),
-        _ => Ok(()),
-    }
-}
-
-pub fn is_shared(instance: &Instance) -> bool {
-    instance.dir.join(SHARE_FILE).is_file()
-}
-
-fn token_of(instance: &Instance) -> Option<String> {
+fn read_share_state(instance: &Instance) -> Option<ShareState> {
     fsutil::read_json::<ShareState>(&instance.dir.join(SHARE_FILE))
         .ok()
         .flatten()
-        .map(|s| s.token)
+}
+
+// ---- Owner side ----
+
+/// The instance's read-only share token, creating one the first time it's shared.
+pub fn start_sharing(instance: &Instance) -> Result<String> {
+    let path = instance.dir.join(SHARE_FILE);
+    let mut state = fsutil::read_json::<ShareState>(&path)?.unwrap_or(ShareState {
+        token: String::new(),
+        read_only: true,
+        coop_token: None,
+        coop: CoopPermissions::default(),
+        custom_addr: None,
+    });
+    if state.token.len() < 16 {
+        state.token = new_token();
+    }
+    state.read_only = true;
+    fsutil::write_json_atomic(&path, &state)?;
+    Ok(state.token)
+}
+
+/// Stops read-only sharing. Keeps Co-op active if it was turned on separately.
+pub fn stop_sharing(instance: &Instance) -> Result<()> {
+    let path = instance.dir.join(SHARE_FILE);
+    let Some(mut state) = fsutil::read_json::<ShareState>(&path)? else {
+        return Ok(());
+    };
+    state.read_only = false;
+    state.token.clear();
+    if state.coop_token.is_none() {
+        match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e).at(&path),
+            _ => Ok(()),
+        }
+    } else {
+        fsutil::write_json_atomic(&path, &state)
+    }
+}
+
+/// Starts or updates Co-op building on `instance`, returning its co-op builder token.
+pub fn start_coop(
+    instance: &Instance,
+    permissions: CoopPermissions,
+    custom_addr: Option<&str>,
+) -> Result<String> {
+    let custom_addr = normalize_custom_addr(custom_addr)?;
+    let path = instance.dir.join(SHARE_FILE);
+    let mut state = fsutil::read_json::<ShareState>(&path)?.unwrap_or(ShareState {
+        token: String::new(),
+        read_only: false,
+        coop_token: None,
+        coop: permissions,
+        custom_addr: None,
+    });
+    let token = state.coop_token.clone().unwrap_or_else(new_token);
+    state.coop_token = Some(token.clone());
+    state.coop = permissions;
+    state.custom_addr = custom_addr;
+    fsutil::write_json_atomic(&path, &state)?;
+    Ok(token)
+}
+
+/// Rotates the Co-op builder token so old co-op codes stop working immediately.
+pub fn regenerate_coop_token(instance: &Instance) -> Result<String> {
+    let path = instance.dir.join(SHARE_FILE);
+    let mut state = fsutil::read_json::<ShareState>(&path)?
+        .ok_or_else(|| Error::Invalid("co-op isn't enabled on this instance".into()))?;
+    if state.coop_token.is_none() {
+        return Err(Error::Invalid(
+            "co-op isn't enabled on this instance".into(),
+        ));
+    }
+    let token = new_token();
+    state.coop_token = Some(token.clone());
+    fsutil::write_json_atomic(&path, &state)?;
+    Ok(token)
+}
+
+/// Stops Co-op building. Old co-op codes stop working immediately; read-only share stays if enabled.
+pub fn stop_coop(instance: &Instance) -> Result<()> {
+    let path = instance.dir.join(SHARE_FILE);
+    let Some(mut state) = fsutil::read_json::<ShareState>(&path)? else {
+        return Ok(());
+    };
+    state.coop_token = None;
+    if !state.read_only || state.token.is_empty() {
+        match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e).at(&path),
+            _ => Ok(()),
+        }
+    } else {
+        fsutil::write_json_atomic(&path, &state)
+    }
+}
+
+/// Whether this instance needs the sync server running (read-only OR co-op hosting).
+pub fn is_shared(instance: &Instance) -> bool {
+    read_share_state(instance)
+        .is_some_and(|s| (s.read_only && !s.token.is_empty()) || s.coop_token.is_some())
+}
+
+/// Whether read-only "Play together" sharing is active.
+pub fn is_read_only_shared(instance: &Instance) -> bool {
+    read_share_state(instance).is_some_and(|s| s.read_only && !s.token.is_empty())
+}
+
+/// Whether this instance is currently hosting a Co-op building session.
+pub fn is_coop_host(instance: &Instance) -> bool {
+    read_share_state(instance).is_some_and(|s| s.coop_token.is_some())
+}
+
+pub fn coop_host_config(instance: &Instance) -> Option<CoopHostConfig> {
+    let s = read_share_state(instance)?;
+    let token = s.coop_token?;
+    Some(CoopHostConfig {
+        token,
+        permissions: s.coop,
+        custom_addr: s.custom_addr,
+    })
 }
 
 /// How friends can reach this PC.
@@ -357,22 +832,30 @@ fn local_ip() -> Option<IpAddr> {
     Some(socket.local_addr().ok()?.ip())
 }
 
-/// Serves every shared instance on `port` (0 picks a free one) until the process exits.
-/// Returns the port it listens on.
+/// Serves every shared and co-op instance on `port` (0 picks a free one) until process exit.
 pub async fn serve(instances: InstanceManager, port: u16) -> Result<u16> {
+    serve_with_hub(instances, port, Arc::new(CoopHub::new())).await
+}
+
+/// Same as [`serve`], using a caller-owned [`CoopHub`] so the app can subscribe to live
+/// co-op events and record host-side activity.
+pub async fn serve_with_hub(
+    instances: InstanceManager,
+    port: u16,
+    hub: Arc<CoopHub>,
+) -> Result<u16> {
     let listener = TcpListener::bind(("0.0.0.0", port))
         .await
         .map_err(|e| Error::Invalid(format!("couldn't open port {port} for sharing: {e}")))?;
     let port = listener.local_addr().at("sync server")?.port();
-    let cache = Arc::new(HashCache::default());
     tokio::spawn(async move {
         loop {
             let Ok((stream, _)) = listener.accept().await else {
                 continue;
             };
-            let (instances, cache) = (instances.clone(), Arc::clone(&cache));
+            let (instances, hub) = (instances.clone(), Arc::clone(&hub));
             tokio::spawn(async move {
-                if let Err(e) = handle(stream, &instances, &cache).await {
+                if let Err(e) = handle(stream, &instances, &hub).await {
                     tracing::debug!("sync request failed: {e}");
                 }
             });
@@ -381,51 +864,168 @@ pub async fn serve(instances: InstanceManager, port: u16) -> Result<u16> {
     Ok(port)
 }
 
-async fn handle(
-    mut stream: TcpStream,
-    instances: &InstanceManager,
-    cache: &HashCache,
-) -> Result<()> {
-    let mut buf = vec![0u8; 8192];
+struct ParsedHead {
+    method: String,
+    target: String,
+    headers: HashMap<String, String>,
+    leftover: Vec<u8>,
+}
+
+async fn read_head(stream: &mut TcpStream) -> Result<Option<ParsedHead>> {
+    let mut buf = vec![0u8; MAX_HEADER_BYTES];
     let mut len = 0;
-    let head = loop {
+    let header_end = loop {
         let n = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut buf[len..]))
             .await
             .map_err(|_| Error::Invalid("request timed out".into()))?
             .at("sync request")?;
         if n == 0 {
-            return Ok(());
+            return Ok(None);
         }
         len += n;
-        if let Some(end) = buf[..len].windows(4).position(|w| w == b"\r\n\r\n") {
-            break String::from_utf8_lossy(&buf[..end]).into_owned();
+        if let Some(pos) = buf[..len].windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
         }
         if len == buf.len() {
-            return respond(&mut stream, 431, "text/plain", b"too large").await;
+            respond(stream, 431, "text/plain", b"headers too large").await?;
+            return Ok(None);
         }
     };
-    let target = head
-        .lines()
-        .next()
-        .and_then(|l| l.strip_prefix("GET "))
-        .and_then(|l| l.split(' ').next())
-        .unwrap_or("");
-    let Ok(url) = url::Url::parse(&format!("http://pack{target}")) else {
+    let head = String::from_utf8_lossy(&buf[..header_end]);
+    let mut lines = head.lines();
+    let req_line = lines.next().unwrap_or("");
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_ascii_uppercase();
+    let target = parts.next().unwrap_or("").to_owned();
+    let mut headers = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+        }
+    }
+    if headers
+        .get("expect")
+        .is_some_and(|v| v.eq_ignore_ascii_case("100-continue"))
+    {
+        stream
+            .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+            .await
+            .at("sync continue")?;
+    }
+    let leftover = buf[header_end + 4..len].to_vec();
+    Ok(Some(ParsedHead {
+        method,
+        target,
+        headers,
+        leftover,
+    }))
+}
+
+async fn read_body_bytes(
+    stream: &mut TcpStream,
+    leftover: Vec<u8>,
+    content_length: usize,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    if content_length > max_bytes {
+        return Err(Error::Invalid("request body too large".into()));
+    }
+    let mut out = Vec::with_capacity(content_length);
+    let take = leftover.len().min(content_length);
+    out.extend_from_slice(&leftover[..take]);
+    let mut buf = [0u8; 8192];
+    while out.len() < content_length {
+        let want = (content_length - out.len()).min(buf.len());
+        let n = tokio::time::timeout(Duration::from_secs(15), stream.read(&mut buf[..want]))
+            .await
+            .map_err(|_| Error::Invalid("request body timed out".into()))?
+            .at("sync request body")?;
+        if n == 0 {
+            return Err(Error::Invalid("unexpected end of request body".into()));
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    Ok(out)
+}
+
+async fn stream_body_to_temp(
+    stream: &mut TcpStream,
+    leftover: &[u8],
+    content_length: u64,
+    tmp_path: &Path,
+) -> Result<String> {
+    use sha1::{Digest, Sha1};
+    if let Some(parent) = tmp_path.parent() {
+        tokio::fs::create_dir_all(parent).await.at(parent)?;
+    }
+    let mut file = tokio::fs::File::create(tmp_path).await.at(tmp_path)?;
+    let mut hasher = Sha1::new();
+    let mut written: u64 = 0;
+
+    let initial = (leftover.len() as u64).min(content_length) as usize;
+    if initial > 0 {
+        file.write_all(&leftover[..initial]).await.at(tmp_path)?;
+        hasher.update(&leftover[..initial]);
+        written += initial as u64;
+    }
+
+    let mut buf = vec![0u8; 64 * 1024];
+    while written < content_length {
+        let want = ((content_length - written) as usize).min(buf.len());
+        let n = tokio::time::timeout(Duration::from_secs(30), stream.read(&mut buf[..want]))
+            .await
+            .map_err(|_| Error::Invalid("upload timed out".into()))?
+            .at("sync upload")?;
+        if n == 0 {
+            return Err(Error::Invalid("upload disconnected early".into()));
+        }
+        file.write_all(&buf[..n]).await.at(tmp_path)?;
+        hasher.update(&buf[..n]);
+        written += n as u64;
+    }
+    file.flush().await.at(tmp_path)?;
+    drop(file);
+    Ok(fsutil::hex(&hasher.finalize()))
+}
+
+enum AuthMatch {
+    ReadOnly(Instance),
+    Coop(Instance, CoopPermissions),
+}
+
+fn find_by_token(instances: &InstanceManager, token: &str) -> Option<AuthMatch> {
+    for inst in instances.list().unwrap_or_default() {
+        let Some(state) = read_share_state(&inst) else {
+            continue;
+        };
+        if let Some(ct) = state.coop_token.as_deref()
+            && constant_eq(ct, token)
+        {
+            return Some(AuthMatch::Coop(inst, state.coop));
+        }
+        if state.read_only && !state.token.is_empty() && constant_eq(&state.token, token) {
+            return Some(AuthMatch::ReadOnly(inst));
+        }
+    }
+    None
+}
+
+async fn handle(mut stream: TcpStream, instances: &InstanceManager, hub: &CoopHub) -> Result<()> {
+    let Some(head) = read_head(&mut stream).await? else {
+        return Ok(());
+    };
+    let Ok(url) = url::Url::parse(&format!("http://pack{}", head.target)) else {
         return respond(&mut stream, 400, "text/plain", b"bad request").await;
     };
     let segs: Vec<&str> = url
         .path_segments()
         .map(Iterator::collect)
         .unwrap_or_default();
-    let (["v1", token, route], true) = (segs.as_slice(), target.starts_with('/')) else {
+    if !head.target.starts_with('/') || segs.len() < 3 || segs[0] != "v1" {
         return respond(&mut stream, 404, "text/plain", b"not found").await;
-    };
-    let instance = instances
-        .list()
-        .unwrap_or_default()
-        .into_iter()
-        .find(|i| token_of(i).is_some_and(|t| constant_eq(&t, token)));
-    let Some(instance) = instance else {
+    }
+    let token = segs[1];
+    let Some(auth) = find_by_token(instances, token) else {
         return respond(
             &mut stream,
             404,
@@ -434,48 +1034,439 @@ async fn handle(
         )
         .await;
     };
-    match *route {
-        "manifest" => {
-            let inst = instance.clone();
-            let manifest = tokio::task::block_in_place(|| build_manifest(&inst, cache))?;
-            let json = serde_json::to_vec(&manifest).map_err(|source| Error::Json {
-                context: "sync manifest".into(),
-                source,
-            })?;
-            respond(&mut stream, 200, "application/json", &json).await
-        }
-        "icon" => match instance.icon_path().map(std::fs::read) {
-            Some(Ok(bytes)) => respond(&mut stream, 200, "application/octet-stream", &bytes).await,
-            _ => respond(&mut stream, 404, "text/plain", b"no picture").await,
-        },
-        "file" => {
-            let rel = url
-                .query_pairs()
-                .find(|(k, _)| k == "p")
-                .map(|(_, v)| v.into_owned())
-                .unwrap_or_default();
-            let path = (syncable(&rel))
-                .then(|| safe_join(&instance.game_dir(), &rel).ok())
-                .flatten()
-                .filter(|p| p.is_file());
-            let Some(path) = path else {
-                return respond(&mut stream, 404, "text/plain", b"no such file").await;
-            };
-            let mut file = tokio::fs::File::open(&path).await.at(&path)?;
-            let size = file.metadata().await.at(&path)?.len();
-            stream
-                .write_all(
-                    format!("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n")
-                        .as_bytes(),
-                )
-                .await
-                .at("sync response")?;
-            tokio::io::copy(&mut file, &mut stream).await.at(&path)?;
-            stream.shutdown().await.ok();
-            Ok(())
-        }
-        _ => respond(&mut stream, 404, "text/plain", b"not found").await,
+
+    // Read-only routes (accessible to both ReadOnly and Coop tokens).
+    if segs.len() == 3 && head.method == "GET" {
+        let instance = match &auth {
+            AuthMatch::ReadOnly(i) | AuthMatch::Coop(i, _) => i,
+        };
+        return match segs[2] {
+            "manifest" => {
+                let inst = instance.clone();
+                let manifest = tokio::task::block_in_place(|| build_manifest(&inst, &hub.cache))?;
+                let json = serde_json::to_vec(&manifest).map_err(|source| Error::Json {
+                    context: "sync manifest".into(),
+                    source,
+                })?;
+                respond(&mut stream, 200, "application/json", &json).await
+            }
+            "icon" => match instance.icon_path().map(std::fs::read) {
+                Some(Ok(bytes)) => {
+                    respond(&mut stream, 200, "application/octet-stream", &bytes).await
+                }
+                _ => respond(&mut stream, 404, "text/plain", b"no picture").await,
+            },
+            "file" => {
+                let rel = query_param(&url, "p").unwrap_or_default();
+                let game_dir = instance.game_dir();
+                let path = (syncable(&rel))
+                    .then(|| safe_join(&game_dir, &rel).ok())
+                    .flatten()
+                    .and_then(|p| {
+                        let canon_root = std::fs::canonicalize(&game_dir).ok()?;
+                        let canon_file = std::fs::canonicalize(&p).ok()?;
+                        (canon_file.starts_with(&canon_root) && canon_file.is_file())
+                            .then_some(canon_file)
+                    });
+                let Some(path) = path else {
+                    return respond(&mut stream, 404, "text/plain", b"no such file").await;
+                };
+                let mut file = tokio::fs::File::open(&path).await.at(&path)?;
+                let size = file.metadata().await.at(&path)?.len();
+                stream
+                    .write_all(
+                        format!("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n")
+                            .as_bytes(),
+                    )
+                    .await
+                    .at("sync response")?;
+                tokio::io::copy(&mut file, &mut stream).await.at(&path)?;
+                stream.shutdown().await.ok();
+                Ok(())
+            }
+            _ => respond(&mut stream, 404, "text/plain", b"not found").await,
+        };
     }
+
+    // Co-op routes require a Coop token.
+    if segs.len() == 4 && segs[2] == "coop" {
+        let AuthMatch::Coop(instance, perms) = auth else {
+            return respond(
+                &mut stream,
+                403,
+                "text/plain",
+                b"this share code is read-only",
+            )
+            .await;
+        };
+        let actor = sanitize_actor(
+            head.headers
+                .get("x-actor")
+                .map(String::as_str)
+                .unwrap_or("Friend"),
+        );
+        return handle_coop(
+            &mut stream,
+            &head,
+            &url,
+            segs[3],
+            &instance,
+            perms,
+            &actor,
+            hub,
+        )
+        .await;
+    }
+
+    respond(&mut stream, 404, "text/plain", b"not found").await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_coop(
+    stream: &mut TcpStream,
+    head: &ParsedHead,
+    url: &url::Url,
+    route: &str,
+    instance: &Instance,
+    perms: CoopPermissions,
+    actor: &str,
+    hub: &CoopHub,
+) -> Result<()> {
+    match (head.method.as_str(), route) {
+        ("GET", "status") => {
+            let inst = instance.clone();
+            let fingerprint = tokio::task::block_in_place(|| fast_fingerprint(&inst));
+            let status = CoopStatus {
+                rev: hub.rev(),
+                fingerprint,
+                name: instance.config.name.clone(),
+                game_version: instance.config.game_version.clone(),
+                loader: instance.config.loader,
+                loader_version: instance.config.loader_version.clone(),
+                permissions: perms,
+                events: hub.events_for(&instance.id),
+            };
+            respond_json(stream, 200, &status).await
+        }
+        ("PUT", "file") => {
+            let rel = query_param(url, "p").unwrap_or_default();
+            let kind = match classify_coop_path(&rel) {
+                Ok(k) => k,
+                Err(e) => {
+                    return respond(stream, 400, "text/plain", e.to_string().as_bytes()).await;
+                }
+            };
+            if kind == CoopTargetKind::ModOrPack && !perms.allow_mods {
+                return respond(
+                    stream,
+                    403,
+                    "text/plain",
+                    b"The host has disabled mod changes for this co-op session",
+                )
+                .await;
+            }
+            if kind == CoopTargetKind::Config && !perms.allow_configs {
+                return respond(
+                    stream,
+                    403,
+                    "text/plain",
+                    b"The host has disabled config changes for this co-op session",
+                )
+                .await;
+            }
+            let Some(cl) = head
+                .headers
+                .get("content-length")
+                .and_then(|v| v.parse::<u64>().ok())
+            else {
+                return respond(stream, 411, "text/plain", b"missing Content-Length").await;
+            };
+            let max_bytes = match kind {
+                CoopTargetKind::ModOrPack => MAX_MOD_UPLOAD_BYTES,
+                CoopTargetKind::Config => MAX_CONFIG_BYTES,
+            };
+            if cl > max_bytes {
+                return respond(stream, 413, "text/plain", b"file is too large").await;
+            }
+            let game_dir = instance.game_dir();
+            let dest = match safe_join(&game_dir, &rel) {
+                Ok(p) => p,
+                Err(e) => {
+                    return respond(stream, 400, "text/plain", e.to_string().as_bytes()).await;
+                }
+            };
+            // Refuse symlinks along the path.
+            if has_symlink_component(&game_dir, &rel) {
+                return respond(stream, 400, "text/plain", b"refusing symlink target").await;
+            }
+
+            let existed = dest.is_file();
+            let force = head.headers.get("x-force").is_some_and(|v| v == "1");
+            if !force && let Some(base_sha1) = head.headers.get("x-base-sha1") {
+                if base_sha1.eq_ignore_ascii_case("none") && existed {
+                    let current_sha1 = fsutil::sha1_file(&dest).unwrap_or_default();
+                    let current_content = (kind == CoopTargetKind::Config)
+                        .then(|| std::fs::read_to_string(&dest).ok())
+                        .flatten();
+                    return respond_json(
+                        stream,
+                        409,
+                        &serde_json::json!({
+                            "error": "file already exists on host",
+                            "current_sha1": current_sha1,
+                            "current_content": current_content,
+                        }),
+                    )
+                    .await;
+                } else if !base_sha1.eq_ignore_ascii_case("none") && existed {
+                    let current_sha1 = fsutil::sha1_file(&dest).unwrap_or_default();
+                    if !current_sha1.eq_ignore_ascii_case(base_sha1) {
+                        let current_content = (kind == CoopTargetKind::Config)
+                            .then(|| std::fs::read_to_string(&dest).ok())
+                            .flatten();
+                        return respond_json(
+                            stream,
+                            409,
+                            &serde_json::json!({
+                                "error": "file changed on host",
+                                "current_sha1": current_sha1,
+                                "current_content": current_content,
+                            }),
+                        )
+                        .await;
+                    }
+                }
+            }
+
+            // Take a safety restore point on the host before remote modifications.
+            let inst_snap = instance.clone();
+            let actor_snap = actor.to_owned();
+            tokio::task::block_in_place(|| {
+                let _ = crate::snapshot::take(&inst_snap, &format!("Co-op edit by {actor_snap}"));
+            });
+
+            let tmp = dest.with_file_name(format!(
+                ".coop-{}-{}.tmp",
+                std::process::id(),
+                uuid::Uuid::new_v4().simple()
+            ));
+            let sha1 = match stream_body_to_temp(stream, &head.leftover, cl, &tmp).await {
+                Ok(h) => h,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    return respond(stream, 400, "text/plain", e.to_string().as_bytes()).await;
+                }
+            };
+
+            if kind == CoopTargetKind::Config {
+                let valid_text = tokio::task::block_in_place(|| {
+                    std::fs::read(&tmp)
+                        .ok()
+                        .is_some_and(|b| !b.contains(&0) && std::str::from_utf8(&b).is_ok())
+                });
+                if !valid_text {
+                    let _ = std::fs::remove_file(&tmp);
+                    return respond(
+                        stream,
+                        400,
+                        "text/plain",
+                        b"config files must be valid UTF-8 text",
+                    )
+                    .await;
+                }
+            }
+
+            if let Err(e) = std::fs::rename(&tmp, &dest) {
+                let _ = std::fs::remove_file(&tmp);
+                return respond(
+                    stream,
+                    409,
+                    "text/plain",
+                    format!("Couldn't save file on host (is Minecraft running?): {e}").as_bytes(),
+                )
+                .await;
+            }
+
+            // Optional content metadata header for mods installed from Modrinth / CurseForge.
+            let mut detail = None;
+            if kind == CoopTargetKind::ModOrPack
+                && let Some(meta_b64) = head.headers.get("x-content-meta")
+                && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(meta_b64)
+                && let Ok(mut entry) = serde_json::from_slice::<ContentEntry>(&bytes)
+            {
+                let base_rel = rel.strip_suffix(".disabled").unwrap_or(&rel).to_owned();
+                entry.file = base_rel;
+                entry.sha1 = Some(sha1.clone());
+                detail = Some(entry.title.clone());
+                let _ = content_install::upsert_entry(instance, entry);
+            }
+
+            let action = if existed {
+                CoopAction::Updated
+            } else {
+                CoopAction::Added
+            };
+            hub.record(&instance.id, actor, action, &rel, detail);
+            let inst = instance.clone();
+            let fingerprint = tokio::task::block_in_place(|| fast_fingerprint(&inst));
+            respond_json(
+                stream,
+                200,
+                &serde_json::json!({
+                    "sha1": sha1,
+                    "size": cl,
+                    "rev": hub.rev(),
+                    "fingerprint": fingerprint,
+                }),
+            )
+            .await
+        }
+        ("DELETE", "file") => {
+            let rel = query_param(url, "p").unwrap_or_default();
+            let kind = match classify_coop_path(&rel) {
+                Ok(k) => k,
+                Err(e) => {
+                    return respond(stream, 400, "text/plain", e.to_string().as_bytes()).await;
+                }
+            };
+            if kind == CoopTargetKind::ModOrPack && !perms.allow_mods {
+                return respond(
+                    stream,
+                    403,
+                    "text/plain",
+                    b"The host has disabled mod changes for this co-op session",
+                )
+                .await;
+            }
+            if kind == CoopTargetKind::Config && !perms.allow_configs {
+                return respond(
+                    stream,
+                    403,
+                    "text/plain",
+                    b"The host has disabled config changes for this co-op session",
+                )
+                .await;
+            }
+            let inst_snap = instance.clone();
+            let actor_snap = actor.to_owned();
+            tokio::task::block_in_place(|| {
+                let _ = crate::snapshot::take(&inst_snap, &format!("Co-op edit by {actor_snap}"));
+            });
+
+            let res = match kind {
+                CoopTargetKind::ModOrPack => {
+                    let base = rel.strip_suffix(".disabled").unwrap_or(&rel);
+                    content_install::remove(instance, base)
+                }
+                CoopTargetKind::Config => configs::delete(instance, &rel),
+            };
+            if let Err(e) = res {
+                return respond(
+                    stream,
+                    409,
+                    "text/plain",
+                    format!("Couldn't remove file on host (is Minecraft running?): {e}").as_bytes(),
+                )
+                .await;
+            }
+            hub.record(&instance.id, actor, CoopAction::Removed, &rel, None);
+            let inst = instance.clone();
+            let fingerprint = tokio::task::block_in_place(|| fast_fingerprint(&inst));
+            respond_json(
+                stream,
+                200,
+                &serde_json::json!({
+                    "rev": hub.rev(),
+                    "fingerprint": fingerprint,
+                }),
+            )
+            .await
+        }
+        ("POST", "toggle") => {
+            if !perms.allow_mods {
+                return respond(
+                    stream,
+                    403,
+                    "text/plain",
+                    b"The host has disabled mod changes for this co-op session",
+                )
+                .await;
+            }
+            let cl = head
+                .headers
+                .get("content-length")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(0);
+            let body = match read_body_bytes(stream, head.leftover.clone(), cl, MAX_JSON_BODY_BYTES)
+                .await
+            {
+                Ok(b) => b,
+                Err(e) => {
+                    return respond(stream, 400, "text/plain", e.to_string().as_bytes()).await;
+                }
+            };
+            #[derive(Deserialize)]
+            struct ToggleReq {
+                file: String,
+                enabled: bool,
+            }
+            let Ok(req) = serde_json::from_slice::<ToggleReq>(&body) else {
+                return respond(stream, 400, "text/plain", b"invalid toggle request").await;
+            };
+            if classify_coop_path(&req.file).ok() != Some(CoopTargetKind::ModOrPack) {
+                return respond(stream, 400, "text/plain", b"not a mod or pack file").await;
+            }
+            if let Err(e) = content_install::set_enabled(instance, &req.file, req.enabled) {
+                return respond(
+                    stream,
+                    409,
+                    "text/plain",
+                    format!("Couldn't toggle on host: {e}").as_bytes(),
+                )
+                .await;
+            }
+            hub.record(
+                &instance.id,
+                actor,
+                if req.enabled {
+                    CoopAction::Enabled
+                } else {
+                    CoopAction::Disabled
+                },
+                &req.file,
+                None,
+            );
+            let inst = instance.clone();
+            let fingerprint = tokio::task::block_in_place(|| fast_fingerprint(&inst));
+            respond_json(
+                stream,
+                200,
+                &serde_json::json!({
+                    "rev": hub.rev(),
+                    "fingerprint": fingerprint,
+                }),
+            )
+            .await
+        }
+        _ => respond(stream, 404, "text/plain", b"not found").await,
+    }
+}
+
+fn has_symlink_component(root: &Path, rel: &str) -> bool {
+    let mut cur = root.to_owned();
+    for seg in rel.split('/') {
+        cur.push(seg);
+        if std::fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn query_param(url: &url::Url, key: &str) -> Option<String> {
+    url.query_pairs()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.into_owned())
 }
 
 fn constant_eq(a: &str, b: &str) -> bool {
@@ -486,8 +1477,22 @@ fn constant_eq(a: &str, b: &str) -> bool {
             == 0
 }
 
+fn status_reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        409 => "Conflict",
+        411 => "Length Required",
+        413 => "Payload Too Large",
+        431 => "Request Header Fields Too Large",
+        _ => "Error",
+    }
+}
+
 async fn respond(stream: &mut TcpStream, status: u16, kind: &str, body: &[u8]) -> Result<()> {
-    let reason = if status == 200 { "OK" } else { "Error" };
+    let reason = status_reason(status);
     let head = format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
@@ -501,11 +1506,55 @@ async fn respond(stream: &mut TcpStream, status: u16, kind: &str, body: &[u8]) -
     Ok(())
 }
 
-// ---- Friend side ----
+async fn respond_json<T: Serialize>(stream: &mut TcpStream, status: u16, value: &T) -> Result<()> {
+    let json = serde_json::to_vec(value).map_err(|source| Error::Json {
+        context: "coop response".into(),
+        source,
+    })?;
+    respond(stream, status, "application/json", &json).await
+}
 
-/// Whether this instance follows someone else's pack.
+// ---- Friend / Co-op guest side ----
+
+/// Whether this instance follows someone else's pack (read-only OR co-op).
 pub fn is_synced(instance: &Instance) -> bool {
     instance.dir.join(SYNC_FILE).is_file()
+}
+
+/// Whether this instance joined a friend's Co-op building session.
+pub fn is_coop_guest(instance: &Instance) -> bool {
+    fsutil::read_json::<SyncState>(&instance.dir.join(SYNC_FILE))
+        .ok()
+        .flatten()
+        .and_then(|s| s.code)
+        .is_some_and(|c| c.role == ShareRole::Coop)
+}
+
+fn load_coop_state(instance: &Instance) -> Result<(SyncState, ShareCode)> {
+    let state: SyncState = fsutil::read_json(&instance.dir.join(SYNC_FILE))?.unwrap_or_default();
+    let Some(code) = state.code.clone() else {
+        return Err(Error::Invalid(
+            "this instance isn't connected to co-op".into(),
+        ));
+    };
+    if code.role != ShareRole::Coop {
+        return Err(Error::Invalid(
+            "this pack was joined as read-only; ask the host for a Co-op builder code".into(),
+        ));
+    }
+    Ok((state, code))
+}
+
+fn save_sync_state(instance: &Instance, state: &SyncState) -> Result<()> {
+    fsutil::write_json_atomic(&instance.dir.join(SYNC_FILE), state)
+}
+
+pub fn coop_set_actor(instance: &Instance, actor: &str) -> Result<String> {
+    let (mut state, _) = load_coop_state(instance)?;
+    let clean = sanitize_actor(actor);
+    state.actor = Some(clean.clone());
+    save_sync_state(instance, &state)?;
+    Ok(clean)
 }
 
 /// Fetches the owner's manifest from the first address that answers.
@@ -537,7 +1586,7 @@ async fn fetch(http: &Http, code: &ShareCode) -> Result<(String, SyncManifest)> 
     )))
 }
 
-/// Creates an instance that follows a shared pack, then syncs it.
+/// Creates an instance that follows a shared pack (or joins a Co-op build), then syncs it.
 pub async fn join(
     http: &Http,
     instances: &InstanceManager,
@@ -545,7 +1594,24 @@ pub async fn join(
     concurrency: usize,
     progress: Arc<Progress>,
 ) -> Result<String> {
+    join_with_actor(http, instances, code, None, concurrency, progress).await
+}
+
+/// Same as [`join`], recording the builder's display name for Co-op activity logs.
+pub async fn join_with_actor(
+    http: &Http,
+    instances: &InstanceManager,
+    code: &str,
+    actor: Option<&str>,
+    concurrency: usize,
+    progress: Arc<Progress>,
+) -> Result<String> {
     let code = ShareCode::decode(code)?;
+    let source_tag = if code.role == ShareRole::Coop {
+        "coop"
+    } else {
+        "sync"
+    };
     progress.set_stage(format!("Connecting to {}", code.name), 0);
     let (_, manifest) = fetch(http, &code).await?;
     let instance = instances.create_with(
@@ -556,7 +1622,7 @@ pub async fn join(
     )?;
     let instance = instances.update(&instance.id, |c| {
         c.pack = Some(PackOrigin {
-            source: "sync".into(),
+            source: source_tag.into(),
             project_id: None,
             version_id: None,
             name: manifest.name.clone(),
@@ -566,6 +1632,7 @@ pub async fn join(
         &instance.dir.join(SYNC_FILE),
         &SyncState {
             code: Some(code),
+            actor: actor.map(sanitize_actor),
             ..Default::default()
         },
     )?;
@@ -583,7 +1650,7 @@ pub struct SyncReport {
     pub removed: usize,
 }
 
-/// Brings a synced instance up to date with the owner's pack.
+/// Brings a synced or co-op instance up to date with the owner's pack.
 pub async fn sync(
     http: &Http,
     instances: &InstanceManager,
@@ -616,7 +1683,8 @@ pub async fn sync(
     }
 
     let game_dir = instance.game_dir();
-    let mut tasks = Vec::new();
+    let mut public_tasks = Vec::new();
+    let mut direct_tasks = Vec::new();
     for f in &manifest.files {
         if !syncable(&f.path) {
             continue;
@@ -627,23 +1695,49 @@ pub async fn sync(
         if current {
             continue;
         }
-        let url = match &f.url {
-            Some(u) if public_url(u) => u.clone(),
-            _ => {
-                let p: String = url::form_urlencoded::byte_serialize(f.path.as_bytes()).collect();
-                format!("http://{addr}/v1/{}/file?p={p}", code.token)
-            }
-        };
-        tasks.push(
-            DownloadTask::new(url, &dest)
-                .sha1(Some(f.sha1.clone()))
-                .size(Some(f.size)),
-        );
+        let p: String = url::form_urlencoded::byte_serialize(f.path.as_bytes()).collect();
+        let owner_url = format!("http://{addr}/v1/{}/file?p={p}", code.token);
+        match &f.url {
+            Some(u) if public_url(u) => public_tasks.push((
+                DownloadTask::new(u.clone(), &dest)
+                    .sha1(Some(f.sha1.clone()))
+                    .size(Some(f.size)),
+                DownloadTask::new(owner_url, &dest)
+                    .sha1(Some(f.sha1.clone()))
+                    .size(Some(f.size)),
+            )),
+            _ => direct_tasks.push(
+                DownloadTask::new(owner_url, &dest)
+                    .sha1(Some(f.sha1.clone()))
+                    .size(Some(f.size)),
+            ),
+        }
     }
-    let updated = tasks.len();
+    let updated = public_tasks.len() + direct_tasks.len();
     progress.set_stage(format!("Syncing {}", code.name), 0);
-    http.download_all(tasks, concurrency, Verify::Hash, Arc::clone(&progress))
+    if !public_tasks.is_empty() {
+        let cdn: Vec<DownloadTask> = public_tasks.iter().map(|(t, _)| t.clone()).collect();
+        if let Err(e) = http
+            .download_all(cdn, concurrency, Verify::Hash, Arc::clone(&progress))
+            .await
+        {
+            if matches!(e, Error::Cancelled) {
+                return Err(e);
+            }
+            tracing::warn!("public CDN download failed during sync, falling back to host: {e}");
+            // Any file still missing or invalid after CDN failure will be pulled from the owner.
+            direct_tasks.extend(public_tasks.into_iter().map(|(_, fallback)| fallback));
+        }
+    }
+    if !direct_tasks.is_empty() {
+        http.download_all(
+            direct_tasks,
+            concurrency,
+            Verify::Hash,
+            Arc::clone(&progress),
+        )
         .await?;
+    }
 
     // Files the owner removed. Files the player added themselves are left alone.
     let keep: std::collections::HashSet<&str> =
@@ -697,8 +1791,383 @@ pub async fn sync(
         .iter()
         .map(|f| (f.path.clone(), f.sha1.clone()))
         .collect();
+    state.last_fingerprint = manifest.fingerprint;
     fsutil::write_json_atomic(&state_path, &state)?;
     Ok(SyncReport { updated, removed })
+}
+
+/// Checks live co-op status against the host (permissions, events, whether local copy is behind).
+pub async fn coop_guest_status(http: &Http, instance: &Instance) -> Result<CoopGuestStatus> {
+    let (mut state, mut code) = load_coop_state(instance)?;
+    let actor = state.actor.clone().unwrap_or_else(|| "Friend".into());
+    let mut last = None;
+    for addr in code.addrs.clone() {
+        let url = format!("http://{addr}/v1/{}/coop/status", code.token);
+        let r = tokio::time::timeout(Duration::from_secs(5), http.client().get(&url).send()).await;
+        match r {
+            Ok(Ok(resp)) if resp.status().is_success() => {
+                let status = resp.json::<CoopStatus>().await?;
+                let behind = state
+                    .last_fingerprint
+                    .as_deref()
+                    .is_some_and(|fp| fp != status.fingerprint);
+                if code.addrs.first().map(String::as_str) != Some(addr.as_str()) {
+                    code.addrs.retain(|a| a != &addr);
+                    code.addrs.insert(0, addr);
+                    state.code = Some(code.clone());
+                    let _ = save_sync_state(instance, &state);
+                }
+                return Ok(CoopGuestStatus {
+                    online: true,
+                    behind,
+                    actor,
+                    host_name: status.name.clone(),
+                    status: Some(status),
+                    error: None,
+                });
+            }
+            Ok(Ok(resp)) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
+                return Ok(CoopGuestStatus {
+                    online: false,
+                    behind: false,
+                    actor,
+                    host_name: code.name,
+                    status: None,
+                    error: Some(
+                        "Co-op sharing was stopped or rotated on the host. Ask for a new code."
+                            .into(),
+                    ),
+                });
+            }
+            Ok(Ok(resp)) => {
+                let text = resp.text().await.unwrap_or_default();
+                last = Some(if text.is_empty() {
+                    "host returned an error".into()
+                } else {
+                    text
+                });
+            }
+            Ok(Err(e)) => last = Some(e.to_string()),
+            Err(_) => last = Some("host timed out".into()),
+        }
+    }
+    Ok(CoopGuestStatus {
+        online: false,
+        behind: false,
+        actor,
+        host_name: code.name,
+        status: None,
+        error: Some(format!(
+            "Host is offline ({})",
+            last.unwrap_or_else(|| "no answer".into())
+        )),
+    })
+}
+
+fn encode_query_path(rel: &str) -> String {
+    url::form_urlencoded::byte_serialize(rel.as_bytes()).collect()
+}
+
+/// Uploads a local file from a Co-op guest instance to the host.
+pub async fn coop_push_file(
+    http: &Http,
+    instance: &Instance,
+    rel: &str,
+    entry_meta: Option<&ContentEntry>,
+) -> Result<()> {
+    classify_coop_path(rel)?;
+    let (mut state, mut code) = load_coop_state(instance)?;
+    let actor = state.actor.clone().unwrap_or_else(|| "Friend".into());
+    let local_path = safe_join(&instance.game_dir(), rel)?;
+    let bytes = tokio::fs::read(&local_path).await.at(&local_path)?;
+    let sha1 = fsutil::sha1_bytes(&bytes);
+    let meta_header = entry_meta
+        .and_then(|e| serde_json::to_vec(e).ok())
+        .map(|j| base64::engine::general_purpose::STANDARD.encode(j));
+    let p = encode_query_path(rel);
+
+    let mut last = None;
+    for addr in code.addrs.clone() {
+        let url = format!("http://{addr}/v1/{}/coop/file?p={p}", code.token);
+        let mut req = http
+            .client()
+            .put(&url)
+            .header("X-Actor", &actor)
+            .header("X-Force", "1")
+            .body(bytes.clone());
+        if let Some(m) = &meta_header {
+            req = req.header("X-Content-Meta", m);
+        }
+        let r = tokio::time::timeout(Duration::from_secs(60), req.send()).await;
+        match r {
+            Ok(Ok(resp)) if resp.status().is_success() => {
+                let v: serde_json::Value = resp.json().await.unwrap_or_default();
+                code.addrs.retain(|a| a != &addr);
+                code.addrs.insert(0, addr);
+                state.code = Some(code);
+                state.files.insert(rel.to_owned(), sha1);
+                if let Some(fp) = v.get("fingerprint").and_then(|x| x.as_str()) {
+                    state.last_fingerprint = Some(fp.to_owned());
+                }
+                save_sync_state(instance, &state)?;
+                return Ok(());
+            }
+            Ok(Ok(resp)) => {
+                let status = resp.status();
+                let msg = resp.text().await.unwrap_or_default();
+                if matches!(
+                    status,
+                    reqwest::StatusCode::FORBIDDEN
+                        | reqwest::StatusCode::NOT_FOUND
+                        | reqwest::StatusCode::BAD_REQUEST
+                        | reqwest::StatusCode::CONFLICT
+                        | reqwest::StatusCode::PAYLOAD_TOO_LARGE
+                ) {
+                    return Err(Error::Invalid(if msg.is_empty() {
+                        format!("Co-op host rejected the change ({status})")
+                    } else {
+                        msg
+                    }));
+                }
+                last = Some(format!("host answered {status}"));
+            }
+            Ok(Err(e)) => last = Some(e.to_string()),
+            Err(_) => last = Some("upload timed out".into()),
+        }
+    }
+    Err(Error::Invalid(format!(
+        "Couldn't push {rel} to the co-op host ({}). Keep the host's Elysium open.",
+        last.unwrap_or_default()
+    )))
+}
+
+/// Pushes a config edit from a Co-op guest to the host with optimistic conflict detection,
+/// then saves locally on success.
+pub async fn coop_push_config(
+    http: &Http,
+    instance: &Instance,
+    rel: &str,
+    content: &str,
+    base_sha1: Option<&str>,
+    force: bool,
+) -> Result<ConfigSaveOutcome> {
+    let rel = configs::validate_path(rel)?;
+    let bytes = content.as_bytes();
+    if bytes.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(Error::Invalid(
+            "config files larger than 2 MB can't be saved here".into(),
+        ));
+    }
+    if bytes.contains(&0) {
+        return Err(Error::Invalid(
+            "config text cannot contain null bytes".into(),
+        ));
+    }
+    let (mut state, mut code) = load_coop_state(instance)?;
+    let actor = state.actor.clone().unwrap_or_else(|| "Friend".into());
+    let p = encode_query_path(&rel);
+
+    let mut last = None;
+    for addr in code.addrs.clone() {
+        let url = format!("http://{addr}/v1/{}/coop/file?p={p}", code.token);
+        let mut req = http
+            .client()
+            .put(&url)
+            .header("X-Actor", &actor)
+            .body(bytes.to_vec());
+        if force {
+            req = req.header("X-Force", "1");
+        } else if let Some(base) = base_sha1 {
+            req = req.header("X-Base-Sha1", base);
+        }
+        let r = tokio::time::timeout(Duration::from_secs(15), req.send()).await;
+        match r {
+            Ok(Ok(resp)) if resp.status().is_success() => {
+                let v: serde_json::Value = resp.json().await.unwrap_or_default();
+                let saved = configs::write(instance, &rel, content)?;
+                code.addrs.retain(|a| a != &addr);
+                code.addrs.insert(0, addr);
+                state.code = Some(code);
+                state.files.insert(rel.clone(), saved.sha1.clone());
+                if let Some(fp) = v.get("fingerprint").and_then(|x| x.as_str()) {
+                    state.last_fingerprint = Some(fp.to_owned());
+                }
+                save_sync_state(instance, &state)?;
+                return Ok(ConfigSaveOutcome::Saved { file: saved });
+            }
+            Ok(Ok(resp)) if resp.status() == reqwest::StatusCode::CONFLICT => {
+                let text = resp.text().await.unwrap_or_default();
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)
+                    && let Some(current_sha1) = v.get("current_sha1").and_then(|x| x.as_str())
+                {
+                    let current_content = v
+                        .get("current_content")
+                        .and_then(|x| x.as_str())
+                        .map(str::to_owned);
+                    return Ok(ConfigSaveOutcome::Conflict {
+                        current_sha1: current_sha1.to_owned(),
+                        current_content,
+                    });
+                }
+                return Err(Error::Invalid(if text.is_empty() {
+                    "Config conflict on host".into()
+                } else {
+                    text
+                }));
+            }
+            Ok(Ok(resp)) => {
+                let status = resp.status();
+                let msg = resp.text().await.unwrap_or_default();
+                if matches!(
+                    status,
+                    reqwest::StatusCode::FORBIDDEN
+                        | reqwest::StatusCode::NOT_FOUND
+                        | reqwest::StatusCode::BAD_REQUEST
+                        | reqwest::StatusCode::PAYLOAD_TOO_LARGE
+                ) {
+                    return Err(Error::Invalid(if msg.is_empty() {
+                        format!("Co-op host rejected the edit ({status})")
+                    } else {
+                        msg
+                    }));
+                }
+                last = Some(format!("host answered {status}"));
+            }
+            Ok(Err(e)) => last = Some(e.to_string()),
+            Err(_) => last = Some("request timed out".into()),
+        }
+    }
+    Err(Error::Invalid(format!(
+        "Couldn't reach the co-op host to save {rel} ({})",
+        last.unwrap_or_default()
+    )))
+}
+
+/// Deletes a mod/pack/config on the Co-op host and updates the guest's sync ledger.
+pub async fn coop_delete_file(http: &Http, instance: &Instance, rel: &str) -> Result<()> {
+    classify_coop_path(rel)?;
+    let (mut state, mut code) = load_coop_state(instance)?;
+    let actor = state.actor.clone().unwrap_or_else(|| "Friend".into());
+    let p = encode_query_path(rel);
+    let mut last = None;
+    for addr in code.addrs.clone() {
+        let url = format!("http://{addr}/v1/{}/coop/file?p={p}", code.token);
+        let req = http.client().delete(&url).header("X-Actor", &actor);
+        let r = tokio::time::timeout(Duration::from_secs(15), req.send()).await;
+        match r {
+            Ok(Ok(resp)) if resp.status().is_success() => {
+                let v: serde_json::Value = resp.json().await.unwrap_or_default();
+                code.addrs.retain(|a| a != &addr);
+                code.addrs.insert(0, addr);
+                state.code = Some(code);
+                let base = rel.strip_suffix(".disabled").unwrap_or(rel);
+                state.files.remove(base);
+                state.files.remove(&format!("{base}.disabled"));
+                if let Some(fp) = v.get("fingerprint").and_then(|x| x.as_str()) {
+                    state.last_fingerprint = Some(fp.to_owned());
+                }
+                save_sync_state(instance, &state)?;
+                return Ok(());
+            }
+            Ok(Ok(resp)) => {
+                let status = resp.status();
+                let msg = resp.text().await.unwrap_or_default();
+                if matches!(
+                    status,
+                    reqwest::StatusCode::FORBIDDEN
+                        | reqwest::StatusCode::NOT_FOUND
+                        | reqwest::StatusCode::BAD_REQUEST
+                        | reqwest::StatusCode::CONFLICT
+                ) {
+                    return Err(Error::Invalid(if msg.is_empty() {
+                        format!("Co-op host rejected the delete ({status})")
+                    } else {
+                        msg
+                    }));
+                }
+                last = Some(format!("host answered {status}"));
+            }
+            Ok(Err(e)) => last = Some(e.to_string()),
+            Err(_) => last = Some("request timed out".into()),
+        }
+    }
+    Err(Error::Invalid(format!(
+        "Couldn't reach the co-op host to remove {rel} ({})",
+        last.unwrap_or_default()
+    )))
+}
+
+/// Toggles a mod/pack on the Co-op host and updates the guest's sync ledger.
+pub async fn coop_toggle_content(
+    http: &Http,
+    instance: &Instance,
+    file: &str,
+    enabled: bool,
+) -> Result<()> {
+    if classify_coop_path(file)? != CoopTargetKind::ModOrPack {
+        return Err(Error::Invalid("not a mod or pack file".into()));
+    }
+    let (mut state, mut code) = load_coop_state(instance)?;
+    let actor = state.actor.clone().unwrap_or_else(|| "Friend".into());
+    let payload = serde_json::json!({ "file": file, "enabled": enabled });
+    let mut last = None;
+    for addr in code.addrs.clone() {
+        let url = format!("http://{addr}/v1/{}/coop/toggle", code.token);
+        let req = http
+            .client()
+            .post(&url)
+            .header("X-Actor", &actor)
+            .json(&payload);
+        let r = tokio::time::timeout(Duration::from_secs(15), req.send()).await;
+        match r {
+            Ok(Ok(resp)) if resp.status().is_success() => {
+                let v: serde_json::Value = resp.json().await.unwrap_or_default();
+                code.addrs.retain(|a| a != &addr);
+                code.addrs.insert(0, addr);
+                state.code = Some(code);
+                let base = file.strip_suffix(".disabled").unwrap_or(file);
+                let on_key = base.to_owned();
+                let off_key = format!("{base}.disabled");
+                let (from, to) = if enabled {
+                    (off_key, on_key)
+                } else {
+                    (on_key, off_key)
+                };
+                if let Some(hash) = state.files.remove(&from) {
+                    state.files.insert(to, hash);
+                }
+                if let Some(fp) = v.get("fingerprint").and_then(|x| x.as_str()) {
+                    state.last_fingerprint = Some(fp.to_owned());
+                }
+                save_sync_state(instance, &state)?;
+                return Ok(());
+            }
+            Ok(Ok(resp)) => {
+                let status = resp.status();
+                let msg = resp.text().await.unwrap_or_default();
+                if matches!(
+                    status,
+                    reqwest::StatusCode::FORBIDDEN
+                        | reqwest::StatusCode::NOT_FOUND
+                        | reqwest::StatusCode::BAD_REQUEST
+                        | reqwest::StatusCode::CONFLICT
+                ) {
+                    return Err(Error::Invalid(if msg.is_empty() {
+                        format!("Co-op host rejected the toggle ({status})")
+                    } else {
+                        msg
+                    }));
+                }
+                last = Some(format!("host answered {status}"));
+            }
+            Ok(Err(e)) => last = Some(e.to_string()),
+            Err(_) => last = Some("request timed out".into()),
+        }
+    }
+    Err(Error::Invalid(format!(
+        "Couldn't reach the co-op host to toggle {file} ({})",
+        last.unwrap_or_default()
+    )))
 }
 
 #[cfg(test)]
@@ -711,10 +2180,30 @@ mod tests {
             addrs: vec!["1.2.3.4:47630".into(), "192.168.1.5:47630".into()],
             token: "0123456789abcdef0123456789abcdef".into(),
             name: "Friends pack".into(),
+            role: ShareRole::ReadOnly,
         };
         assert_eq!(ShareCode::decode(&code.encode()).unwrap(), code);
+        let coop = ShareCode {
+            role: ShareRole::Coop,
+            ..code.clone()
+        };
+        assert_eq!(ShareCode::decode(&coop.encode()).unwrap(), coop);
         assert!(ShareCode::decode("hello").is_err());
         assert!(ShareCode::decode("elysium-!!").is_err());
+    }
+
+    #[test]
+    fn normalizes_custom_addr() {
+        assert_eq!(
+            normalize_custom_addr(Some("100.64.1.2")).unwrap(),
+            Some(format!("100.64.1.2:{PORT}"))
+        );
+        assert_eq!(
+            normalize_custom_addr(Some("https://my.tunnel.gg:12345/")).unwrap(),
+            Some("my.tunnel.gg:12345".into())
+        );
+        assert_eq!(normalize_custom_addr(Some("   ")).unwrap(), None);
+        assert!(normalize_custom_addr(Some("bad/path:123")).is_err());
     }
 
     #[test]
@@ -723,11 +2212,42 @@ mod tests {
         assert!(syncable("config/sodium-options.json"));
         assert!(syncable("servers.dat"));
         assert!(!syncable("options.txt"));
+        assert!(!syncable("OPTIONS.TXT"));
+        assert!(!syncable("./options.txt"));
+        assert!(!syncable("./saves/world/level.dat"));
+        assert!(!syncable("saves\\world\\level.dat"));
         assert!(!syncable("saves/world/level.dat"));
         assert!(!syncable("mods/../options.txt"));
         assert!(!syncable("/etc/passwd"));
         assert!(!syncable(""));
         assert!(!syncable("config//x"));
+    }
+
+    #[test]
+    fn coop_path_classification_blocks_unsafe_writes() {
+        assert_eq!(
+            classify_coop_path("mods/sodium.jar").unwrap(),
+            CoopTargetKind::ModOrPack
+        );
+        assert_eq!(
+            classify_coop_path("mods/sodium.jar.disabled").unwrap(),
+            CoopTargetKind::ModOrPack
+        );
+        assert_eq!(
+            classify_coop_path("resourcepacks/faithful.zip").unwrap(),
+            CoopTargetKind::ModOrPack
+        );
+        assert_eq!(
+            classify_coop_path("config/create/client.toml").unwrap(),
+            CoopTargetKind::Config
+        );
+        assert!(classify_coop_path("mods/nested/bad.jar").is_err());
+        assert!(classify_coop_path("mods/evil.exe").is_err());
+        assert!(classify_coop_path("config/evil.exe").is_err());
+        assert!(classify_coop_path("config/smuggle.jar").is_err());
+        assert!(classify_coop_path("options.txt").is_err());
+        assert!(classify_coop_path("saves/world/level.dat").is_err());
+        assert!(classify_coop_path("servers.dat").is_err());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -750,6 +2270,7 @@ mod tests {
             addrs: vec![format!("127.0.0.1:{port}")],
             token,
             name: "Pack".into(),
+            role: ShareRole::ReadOnly,
         }
         .encode();
 
@@ -789,5 +2310,138 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn coop_friend_edits_mods_and_configs_live() {
+        let tmp = tempfile::tempdir().unwrap();
+        let owner = InstanceManager::new(tmp.path().join("owner"));
+        let friend = InstanceManager::new(tmp.path().join("friend"));
+        let pack = owner.create("DevPack", "1.21.1").unwrap();
+        let host_dir = pack.game_dir();
+        std::fs::create_dir_all(host_dir.join("mods")).unwrap();
+        std::fs::create_dir_all(host_dir.join("config")).unwrap();
+        std::fs::write(host_dir.join("mods/base.jar"), b"base mod").unwrap();
+        std::fs::write(host_dir.join("config/base.toml"), b"debug = false\n").unwrap();
+
+        let hub = Arc::new(CoopHub::new());
+        let mut rx = hub.subscribe();
+        let coop_token = start_coop(&pack, CoopPermissions::default(), None).unwrap();
+        assert!(is_coop_host(&pack));
+        let port = serve_with_hub(owner.clone(), 0, Arc::clone(&hub))
+            .await
+            .unwrap();
+        let code = ShareCode {
+            addrs: vec![format!("127.0.0.1:{port}")],
+            token: coop_token,
+            name: "DevPack".into(),
+            role: ShareRole::Coop,
+        }
+        .encode();
+
+        let http = Http::new().unwrap();
+        let fid = join_with_actor(
+            &http,
+            &friend,
+            &code,
+            Some("Alex"),
+            4,
+            Arc::new(Progress::new()),
+        )
+        .await
+        .unwrap();
+        let f_inst = friend.get(&fid).unwrap();
+        assert!(is_coop_guest(&f_inst));
+        assert_eq!(f_inst.config.pack.as_ref().unwrap().source, "coop");
+
+        // 1. Friend adds a custom dev JAR and pushes it live to host.
+        std::fs::write(f_inst.game_dir().join("mods/custom-dev.jar"), b"dev jar").unwrap();
+        coop_push_file(&http, &f_inst, "mods/custom-dev.jar", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(host_dir.join("mods/custom-dev.jar")).unwrap(),
+            b"dev jar"
+        );
+        let ev = rx.try_recv().unwrap();
+        assert_eq!(ev.actor, "Alex");
+        assert_eq!(ev.action, CoopAction::Added);
+        assert_eq!(ev.path, "mods/custom-dev.jar");
+
+        // 2. Friend disables a mod on the host.
+        coop_toggle_content(&http, &f_inst, "mods/base.jar", false)
+            .await
+            .unwrap();
+        assert!(host_dir.join("mods/base.jar.disabled").is_file());
+        assert!(!host_dir.join("mods/base.jar").exists());
+
+        // 3. Friend deletes the disabled mod on the host.
+        coop_delete_file(&http, &f_inst, "mods/base.jar")
+            .await
+            .unwrap();
+        assert!(!host_dir.join("mods/base.jar.disabled").exists());
+
+        // 4. Friend edits a config file with optimistic concurrency check.
+        let initial = configs::read(&f_inst, "config/base.toml").unwrap();
+        let outcome = coop_push_config(
+            &http,
+            &f_inst,
+            "config/base.toml",
+            "debug = true\n",
+            Some(&initial.sha1),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(outcome, ConfigSaveOutcome::Saved { .. }));
+        assert_eq!(
+            std::fs::read_to_string(host_dir.join("config/base.toml")).unwrap(),
+            "debug = true\n"
+        );
+
+        // 5. Host edits the config independently -> friend gets a conflict instead of overwriting!
+        std::fs::write(host_dir.join("config/base.toml"), b"debug = host\n").unwrap();
+        let conflict = coop_push_config(
+            &http,
+            &f_inst,
+            "config/base.toml",
+            "debug = stale\n",
+            Some(&initial.sha1),
+            false,
+        )
+        .await
+        .unwrap();
+        match conflict {
+            ConfigSaveOutcome::Conflict {
+                current_content, ..
+            } => assert_eq!(current_content.as_deref(), Some("debug = host\n")),
+            ConfigSaveOutcome::Saved { .. } => panic!("expected conflict"),
+        }
+
+        // 6. Status detects guest is behind after host edit.
+        let gs = coop_guest_status(&http, &f_inst).await.unwrap();
+        assert!(gs.online);
+        assert!(gs.behind);
+
+        // 7. Permission enforcement: turning off allow_configs blocks config writes.
+        start_coop(
+            &pack,
+            CoopPermissions {
+                allow_mods: true,
+                allow_configs: false,
+            },
+            None,
+        )
+        .unwrap();
+        assert!(
+            coop_push_config(&http, &f_inst, "config/base.toml", "x", None, true)
+                .await
+                .is_err()
+        );
+
+        // 8. Regenerating token revokes the old code immediately.
+        let _new_tok = regenerate_coop_token(&pack).unwrap();
+        let gs2 = coop_guest_status(&http, &f_inst).await.unwrap();
+        assert!(!gs2.online);
     }
 }

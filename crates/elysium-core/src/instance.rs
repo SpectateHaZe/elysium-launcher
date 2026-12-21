@@ -102,6 +102,9 @@ pub struct InstanceConfig {
     /// show it; it can't show local files).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon_url: Option<String>,
+    /// Pinned/favorite instances stay at the top of the library.
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,8 +196,9 @@ impl InstanceManager {
         }
         out.sort_by(|a, b| {
             b.config
-                .last_played
-                .cmp(&a.config.last_played)
+                .pinned
+                .cmp(&a.config.pinned)
+                .then_with(|| b.config.last_played.cmp(&a.config.last_played))
                 .then_with(|| {
                     a.config
                         .name
@@ -259,6 +263,7 @@ impl InstanceManager {
                 overrides: InstanceOverrides::default(),
                 linked_dir: None,
                 icon_url: None,
+                pinned: false,
             },
             id,
             dir,
@@ -338,8 +343,69 @@ impl InstanceManager {
         std::fs::remove_dir_all(&dir).at(&dir)
     }
 
+    /// Clones an existing instance (mods, configs, icon, settings), optionally including
+    /// its worlds (`saves/`).
+    pub fn duplicate(&self, id: &str, new_name: &str, include_worlds: bool) -> Result<Instance> {
+        let src = self.get(id)?;
+        let copy = self.create_with(
+            new_name,
+            &src.config.game_version,
+            src.config.loader,
+            src.config.loader_version.clone(),
+        )?;
+        let copy = self.update(&copy.id, |c| {
+            c.material = src.config.material.clone();
+            c.overrides = src.config.overrides.clone();
+            c.icon_url = src.config.icon_url.clone();
+        })?;
+        let r = (|| -> Result<()> {
+            if let Some(icon) = src.icon_path()
+                && let Ok(bytes) = std::fs::read(&icon)
+            {
+                let _ = self.set_icon(&copy.id, &bytes);
+            }
+            let src_index = src.dir.join("content.json");
+            if src_index.is_file() {
+                let _ = std::fs::copy(&src_index, copy.dir.join("content.json"));
+            }
+            let src_game = src.game_dir();
+            let dst_game = copy.game_dir();
+            if src_game.is_dir() {
+                for entry in std::fs::read_dir(&src_game).at(&src_game)?.flatten() {
+                    let name = entry.file_name();
+                    let name_s = name.to_string_lossy();
+                    if matches!(
+                        name_s.as_ref(),
+                        "logs" | "crash-reports" | "natives" | ".fabric" | ".cache" | "backups"
+                    ) {
+                        continue;
+                    }
+                    if !include_worlds && name_s.eq_ignore_ascii_case("saves") {
+                        continue;
+                    }
+                    let from = entry.path();
+                    let to = dst_game.join(&name);
+                    let Ok(ft) = entry.file_type() else {
+                        continue;
+                    };
+                    if ft.is_dir() {
+                        crate::import::copy_tree(&from, &to)?;
+                    } else if ft.is_file() {
+                        std::fs::copy(&from, &to).at(&from)?;
+                    }
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = r {
+            let _ = self.delete(&copy.id);
+            return Err(e);
+        }
+        self.get(&copy.id)
+    }
+
     fn dir_for(&self, id: &str) -> Result<PathBuf> {
-        if id.is_empty() || id == "." || id == ".." || id.contains(['/', '\\']) {
+        if id.is_empty() || id == "." || id == ".." || id.contains(['/', '\\', ':']) {
             return Err(Error::Invalid(format!("invalid instance id '{id}'")));
         }
         Ok(self.root.join(id))
@@ -431,8 +497,12 @@ fn sanitize_dir_name(name: &str) -> String {
         })
         .take(64)
         .collect();
-    let cleaned = cleaned.trim().trim_end_matches('.').trim().to_owned();
-    if cleaned.is_empty() || RESERVED.contains(&cleaned.to_uppercase().as_str()) {
+    let cleaned = cleaned
+        .trim()
+        .trim_end_matches(|c: char| c == '.' || c.is_whitespace())
+        .to_owned();
+    let stem = cleaned.split('.').next().unwrap_or(&cleaned);
+    if cleaned.is_empty() || RESERVED.contains(&stem.to_uppercase().as_str()) {
         format!("instance_{cleaned}")
     } else {
         cleaned
@@ -499,6 +569,13 @@ mod tests {
         mgr.delete(&a.id).unwrap();
         assert!(matches!(mgr.get(&a.id), Err(Error::InstanceNotFound(_))));
         assert!(mgr.get("../x").is_err());
+        assert!(mgr.get("C:foo").is_err());
         assert!(mgr.create("  ", "1.21").is_err());
+
+        // Pinning & duplicating.
+        let copy = mgr.duplicate(&b.id, "Survival Copy", false).unwrap();
+        mgr.update(&copy.id, |c| c.pinned = true).unwrap();
+        let list = mgr.list().unwrap();
+        assert_eq!(list[0].id, copy.id, "pinned instance sorts first");
     }
 }

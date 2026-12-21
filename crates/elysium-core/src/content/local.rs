@@ -4,6 +4,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -11,6 +12,13 @@ use serde_json::Value;
 
 use super::ContentKind;
 use crate::instance::Instance;
+
+static RE_TOML_MOD_ID: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"^\s*modId\s*=\s*["']([^"']+)["']"#).expect("valid regex"));
+static RE_TOML_DISPLAY_NAME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"^\s*displayName\s*=\s*["']([^"']+)["']"#).expect("valid regex"));
+static RE_TOML_LOGO_FILE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"^\s*logoFile\s*=\s*["']([^"']+)["']"#).expect("valid regex"));
 
 /// Pictures bigger than this are ignored.
 const ICON_MAX: u64 = 2 * 1024 * 1024;
@@ -56,9 +64,85 @@ fn icon_path(v: &Value) -> Option<String> {
     }
 }
 
-fn toml_values(src: &str, key: &str) -> Vec<String> {
-    let re = Regex::new(&format!(r#"(?m)^\s*{key}\s*=\s*["']([^"']+)["']"#)).expect("valid regex");
-    re.captures_iter(src).map(|c| c[1].to_owned()).collect()
+/// Extracts `modId`, `displayName`, and `logoFile` from `mods.toml` / `neoforge.mods.toml`,
+/// ignoring `[[dependencies.*]]` tables so dependency IDs aren't blamed as this mod's own IDs.
+fn parse_mods_toml(src: &str) -> (Vec<String>, Option<String>, Option<String>) {
+    let mut ids = Vec::new();
+    let mut name = None;
+    let mut icon = None;
+    let mut section = "";
+    for line in src.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && !trimmed.starts_with('#') {
+            section = trimmed;
+            continue;
+        }
+        let in_deps = section.starts_with("[[dependencies") || section.starts_with("[dependencies");
+        if in_deps {
+            continue;
+        }
+        if section == "[[mods]]"
+            && let Some(c) = RE_TOML_MOD_ID.captures(line)
+        {
+            ids.push(c[1].to_owned());
+        }
+        if name.is_none()
+            && (section == "[[mods]]" || section.is_empty())
+            && let Some(c) = RE_TOML_DISPLAY_NAME.captures(line)
+        {
+            name = Some(c[1].to_owned());
+        }
+        if icon.is_none()
+            && let Some(c) = RE_TOML_LOGO_FILE.captures(line)
+        {
+            icon = Some(c[1].to_owned());
+        }
+    }
+    (ids, name, icon)
+}
+
+fn read_mod_zip(zip: &mut Zip) -> LocalMeta {
+    let mut meta = LocalMeta::default();
+    let mut icon = None;
+    if let Some(v) = text(zip, "fabric.mod.json")
+        .and_then(|t| serde_json::from_str::<Value>(t.trim_start_matches('\u{feff}')).ok())
+    {
+        meta.ids.extend(v["id"].as_str().map(str::to_owned));
+        meta.name = v["name"].as_str().map(str::to_owned);
+        icon = icon_path(&v["icon"]);
+    } else if let Some(v) =
+        text(zip, "quilt.mod.json").and_then(|t| serde_json::from_str::<Value>(&t).ok())
+    {
+        let q = &v["quilt_loader"];
+        meta.ids.extend(q["id"].as_str().map(str::to_owned));
+        meta.name = q["metadata"]["name"].as_str().map(str::to_owned);
+        icon = icon_path(&q["metadata"]["icon"]);
+    } else if let Some(t) =
+        text(zip, "META-INF/neoforge.mods.toml").or_else(|| text(zip, "META-INF/mods.toml"))
+    {
+        let (ids, name, logo) = parse_mods_toml(&t);
+        meta.ids = ids;
+        meta.name = name;
+        icon = logo;
+    } else if let Some(v) =
+        text(zip, "mcmod.info").and_then(|t| serde_json::from_str::<Value>(&t).ok())
+    {
+        // Old Forge: a list of mods, or `{ "modList": [...] }`.
+        let list = v.as_array().or_else(|| v["modList"].as_array());
+        if let Some(first) = list.and_then(|l| l.first()) {
+            meta.ids.extend(first["modid"].as_str().map(str::to_owned));
+            meta.name = first["name"].as_str().map(str::to_owned);
+            icon = first["logoFile"].as_str().map(str::to_owned);
+        }
+    }
+    meta.ids.retain(|i| !i.is_empty() && !i.contains("${"));
+    meta.name = meta
+        .name
+        .filter(|n| !n.trim().is_empty() && !n.contains("${"));
+    meta.icon = icon
+        .filter(|p| !p.is_empty())
+        .and_then(|p| entry(zip, &p, ICON_MAX));
+    meta
 }
 
 /// Reads a mod jar or a resource/shader pack (zip or folder).
@@ -81,55 +165,10 @@ pub fn read(path: &Path, kind: ContentKind) -> LocalMeta {
     let Some(mut zip) = open_zip(path) else {
         return LocalMeta::default();
     };
-    let mut meta = LocalMeta::default();
-    let mut icon = None;
-    if let Some(v) = text(&mut zip, "fabric.mod.json")
-        .and_then(|t| serde_json::from_str::<Value>(t.trim_start_matches('\u{feff}')).ok())
-    {
-        meta.ids.extend(v["id"].as_str().map(str::to_owned));
-        meta.name = v["name"].as_str().map(str::to_owned);
-        icon = icon_path(&v["icon"]);
-    } else if let Some(v) =
-        text(&mut zip, "quilt.mod.json").and_then(|t| serde_json::from_str::<Value>(&t).ok())
-    {
-        let q = &v["quilt_loader"];
-        meta.ids.extend(q["id"].as_str().map(str::to_owned));
-        meta.name = q["metadata"]["name"].as_str().map(str::to_owned);
-        icon = icon_path(&q["metadata"]["icon"]);
-    } else if let Some(t) = text(&mut zip, "META-INF/neoforge.mods.toml")
-        .or_else(|| text(&mut zip, "META-INF/mods.toml"))
-    {
-        meta.ids = toml_values(&t, "modId");
-        meta.name = toml_values(&t, "displayName").into_iter().next();
-        icon = toml_values(&t, "logoFile").into_iter().next();
-    } else if let Some(v) =
-        text(&mut zip, "mcmod.info").and_then(|t| serde_json::from_str::<Value>(&t).ok())
-    {
-        // Old Forge: a list of mods, or `{ "modList": [...] }`.
-        let list = v.as_array().or_else(|| v["modList"].as_array());
-        if let Some(first) = list.and_then(|l| l.first()) {
-            meta.ids.extend(first["modid"].as_str().map(str::to_owned));
-            meta.name = first["name"].as_str().map(str::to_owned);
-            icon = first["logoFile"].as_str().map(str::to_owned);
-        }
-    }
-    meta.ids.retain(|i| !i.is_empty() && !i.contains("${"));
-    meta.name = meta
-        .name
-        .filter(|n| !n.trim().is_empty() && !n.contains("${"));
-    meta.icon = icon
-        .filter(|p| !p.is_empty())
-        .and_then(|p| entry(&mut zip, &p, ICON_MAX));
-    meta
+    read_mod_zip(&mut zip)
 }
 
-/// The Java packages a jar's own classes live in (bundled jars inside it aren't opened),
-/// cut to at most three levels: `net/caffeinemc/mods/sodium/X.class` gives
-/// `net.caffeinemc.mods`.
-pub fn packages(path: &Path) -> Vec<String> {
-    let Some(zip) = open_zip(path) else {
-        return Vec::new();
-    };
+fn packages_in_zip(zip: &Zip) -> Vec<String> {
     let mut out = BTreeSet::new();
     for name in zip.file_names().filter_map(Result::ok) {
         if !name.ends_with(".class") || name.starts_with("META-INF/") {
@@ -143,6 +182,16 @@ pub fn packages(path: &Path) -> Vec<String> {
         out.insert(dirs[..dirs.len().min(3)].join("."));
     }
     out.into_iter().collect()
+}
+
+/// The Java packages a jar's own classes live in (bundled jars inside it aren't opened),
+/// cut to at most three levels: `net/caffeinemc/mods/sodium/X.class` gives
+/// `net.caffeinemc.mods`.
+pub fn packages(path: &Path) -> Vec<String> {
+    let Some(zip) = open_zip(path) else {
+        return Vec::new();
+    };
+    packages_in_zip(&zip)
 }
 
 /// An enabled mod in an instance, for naming culprits in crashes and slow starts.
@@ -196,7 +245,10 @@ pub fn scan_mods(instance: &Instance) -> Vec<ModInfo> {
             continue;
         }
         let path = e.path();
-        let meta = read(&path, ContentKind::Mod);
+        let (meta, pkgs) = match open_zip(&path) {
+            Some(mut zip) => (read_mod_zip(&mut zip), packages_in_zip(&zip)),
+            None => (LocalMeta::default(), Vec::new()),
+        };
         out.push(ModInfo {
             file: format!("mods/{name}"),
             name: meta
@@ -204,7 +256,7 @@ pub fn scan_mods(instance: &Instance) -> Vec<ModInfo> {
                 .clone()
                 .unwrap_or_else(|| name.trim_end_matches(".jar").to_owned()),
             ids: meta.ids,
-            packages: packages(&path)
+            packages: pkgs
                 .into_iter()
                 .filter(|p| !COMMON.iter().any(|c| p.starts_with(c)))
                 .collect(),
@@ -392,7 +444,7 @@ mod tests {
             &[
                 (
                     "META-INF/neoforge.mods.toml",
-                    b"logoFile=\"logo.png\"\n[[mods]]\nmodId=\"jei\"\ndisplayName=\"Just Enough Items\"\n",
+                    b"logoFile=\"logo.png\"\n[[mods]]\nmodId=\"jei\"\ndisplayName=\"Just Enough Items\"\n[[dependencies.jei]]\nmodId=\"neoforge\"\n",
                 ),
                 ("logo.png", b"jei"),
             ],

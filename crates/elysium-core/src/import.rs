@@ -231,14 +231,15 @@ fn read_curseforge(dir: &Path) -> Option<Foreign> {
     })
 }
 
-/// Splits the official launcher's version ids, e.g. `fabric-loader-0.16.9-1.21.1`.
+/// Splits the official launcher's version ids, e.g. `fabric-loader-0.16.9-1.21.1`
+/// or `quilt-loader-0.26.0-beta.1-1.21.1`.
 fn parse_version_id(id: &str) -> (String, ModLoader, Option<String>) {
     for (prefix, loader) in [
         ("fabric-loader-", ModLoader::Fabric),
         ("quilt-loader-", ModLoader::Quilt),
     ] {
         if let Some(rest) = id.strip_prefix(prefix)
-            && let Some((lv, mc)) = rest.split_once('-')
+            && let Some((lv, mc)) = rest.rsplit_once('-')
         {
             return (mc.to_owned(), loader, Some(lv.to_owned()));
         }
@@ -247,6 +248,9 @@ fn parse_version_id(id: &str) -> (String, ModLoader, Option<String>) {
         return (String::new(), ModLoader::NeoForge, Some(lv.to_owned()));
     }
     if let Some((mc, lv)) = id.split_once("-forge-") {
+        return (mc.to_owned(), ModLoader::Forge, Some(lv.to_owned()));
+    }
+    if let Some((mc, lv)) = id.split_once("-Forge") {
         return (mc.to_owned(), ModLoader::Forge, Some(lv.to_owned()));
     }
     (id.to_owned(), ModLoader::Vanilla, None)

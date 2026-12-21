@@ -1,8 +1,9 @@
 <script lang="ts">
   import { app } from "../lib/store.svelte";
-  import { api, errorText } from "../lib/api";
+  import { api, errorText, type Account } from "../lib/api";
   import { open as openDialog } from "@tauri-apps/plugin-dialog";
   import SkinFace from "./SkinFace.svelte";
+  import ConfirmDialog from "./ConfirmDialog.svelte";
   import { duration } from "../lib/format";
 
   // Time played across every instance (sessions run through the Minecraft Launcher aren't timed).
@@ -11,6 +12,13 @@
   const favourite = $derived(app.instances.reduce<(typeof app.instances)[number] | null>((best, i) => (i.playtime_secs > (best?.playtime_secs ?? 0) ? i : best), null));
 
   let skinBusy = $state(false);
+  let skinModel = $state<"classic" | "slim">("classic");
+  let confirmingRemove = $state<Account | null>(null);
+
+  $effect(() => {
+    const active = app.activeAccount;
+    if (active?.skin?.variant) skinModel = active.skin.variant;
+  });
 
   async function changeSkin(slim: boolean) {
     const path = await openDialog({ title: "Choose a skin", multiple: false, filters: [{ name: "Skin", extensions: ["png"] }] });
@@ -86,12 +94,23 @@
             </p>
           </div>
           {#if active && a.kind === "microsoft"}
-            <button class="btn text state" disabled={skinBusy} onclick={() => changeSkin(a.skin?.variant === "slim")}>Change skin</button>
+            <div class="skin-controls">
+              <div class="segmented" role="group" aria-label="Skin model">
+                <button class="state" aria-pressed={skinModel === "classic"} onclick={() => (skinModel = "classic")}>Classic</button>
+                <button class="state" aria-pressed={skinModel === "slim"} onclick={() => (skinModel = "slim")}>Slim</button>
+              </div>
+              <button class="btn tonal state" disabled={skinBusy} onclick={() => changeSkin(skinModel === "slim")}>{skinBusy ? "Uploading…" : "Change skin"}</button>
+            </div>
           {/if}
           {#if !active}
             <button class="btn tonal state" onclick={() => use(a.uuid)}>Play as {a.username}</button>
           {/if}
-          <button class="icon-btn state" title="Remove {a.username}" aria-label="Remove {a.username}" onclick={() => remove(a.uuid, a.username)}>
+          <button
+            class="icon-btn state"
+            title="Remove {a.username}"
+            aria-label="Remove {a.username}"
+            onclick={() => (a.kind === "microsoft" ? (confirmingRemove = a) : void remove(a.uuid, a.username))}
+          >
             <span class="icon">delete</span>
           </button>
         </li>
@@ -128,9 +147,22 @@
 </div>
 </div>
 
+{#if confirmingRemove}
+  {@const acc = confirmingRemove}
+  <ConfirmDialog
+    title="Remove {acc.username}?"
+    body="This signs out of {acc.username} on this PC. You can sign in again any time."
+    confirm="Remove account"
+    danger
+    onconfirm={() => { confirmingRemove = null; void remove(acc.uuid, acc.username); }}
+    oncancel={() => (confirmingRemove = null)}
+  />
+{/if}
+
 <style>
   .scroll { height: 100%; overflow-y: auto; }
-  .page { padding: 56px 40px 72px 8px; max-width: 1280px; }
+  .page { padding: 56px 36px 72px 24px; max-width: 1280px; }
+  .skin-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .big { font-size: 56px; }
   .intro { margin: 10px 0 36px; max-width: 54ch; }
   .totals { margin: 0 0 40px; padding: 18px 22px; display: flex; flex-wrap: wrap; gap: 16px 44px; }

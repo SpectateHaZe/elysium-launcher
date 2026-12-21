@@ -6,6 +6,7 @@ import {
   errorText,
   type AccountStore,
   type Appearance,
+  type CoopEvent,
   type ThemePref,
   type Instance,
   type Job,
@@ -15,6 +16,7 @@ import {
   type Settings,
   type VersionManifest,
 } from "./api";
+import { installedVersion } from "./install.svelte";
 
 export type Route =
   | { name: "home" }
@@ -77,25 +79,35 @@ class AppState {
   manifest = $state<VersionManifest | null>(null);
   manifestError = $state<string | null>(null);
   snack = $state<Snack | null>(null);
-  dialog = $state<"new-instance" | "quit" | "msa" | "import" | { delete: string } | null>(null);
+  dialog = $state<"new-instance" | "quit" | "msa" | "import" | "coop" | { coop: string } | { delete: string } | { duplicate: string } | null>(null);
+  paletteOpen = $state(false);
   sheetOpen = $state(false);
+  /** Bumped whenever a live co-op change lands on a hosted instance. */
+  coopEpoch = $state(0);
+  lastCoopEvent = $state<CoopEvent | null>(null);
   curseforgeConfigured = $state(false);
   curseforgeBuiltin = $state(false);
+  curseforgeCustomKey = $state(false);
   horizonSupported = $state(false);
   jobs = $state<Job[]>([]);
   /** Instance the Discover page installs into. */
   targetId = $state<string | null>(null);
-  /** The open right-click menu. */
   /** The theme editor's unsaved theme, shown live while it's open. */
   themePreview = $state<{ appearance: Appearance; theme: ThemePref } | null>(null);
+  /** The open right-click menu. */
   menu = $state<{ x: number; y: number; items: MenuItem[] } | null>(null);
   /** Files waiting to be downloaded by hand, per instance. */
   manual = $state<{ instanceId: string; items: ManualDownload[] } | null>(null);
+  /** Bumped when a session finishes so overview caches invalidate cleanly. */
+  overviewEpoch = $state(0);
   #jobPoll: ReturnType<typeof setTimeout> | null = null;
+  #jobPollSeq = 0;
   #jobHandlers = new Map<number, (job: Job) => void>();
 
   #poll: ReturnType<typeof setTimeout> | null = null;
+  #sessionPollSeq = 0;
   #snackTimer: ReturnType<typeof setTimeout> | null = null;
+  #instSaveSeq = new Map<string, number>();
 
   selected = $derived(this.instances.find((i) => i.id === this.selectedId) ?? this.instances[0] ?? null);
   activeAccount = $derived(this.accounts.accounts.find((a) => a.uuid === this.accounts.active) ?? null);
@@ -110,6 +122,7 @@ class AppState {
       this.version = b.version;
       this.curseforgeConfigured = b.curseforge_configured;
       this.curseforgeBuiltin = b.curseforge_builtin;
+      this.curseforgeCustomKey = b.curseforge_custom_key;
       this.horizonSupported = b.horizon_supported;
       this.selectedId = b.instances[0]?.id ?? null;
       this.ready = true;
@@ -118,8 +131,29 @@ class AppState {
       return;
     }
     await listen<string>("session-ended", () => {
+      this.overviewEpoch++;
       void this.refreshInstances();
       void this.pollSessions();
+    });
+    await listen<CoopEvent>("coop-changed", (ev) => {
+      const e = ev.payload;
+      this.lastCoopEvent = e;
+      this.coopEpoch++;
+      this.overviewEpoch++;
+      installedVersion.bump();
+      if (e.actor !== "Host") {
+        const verb =
+          e.action === "added"
+            ? "added"
+            : e.action === "updated"
+              ? "edited"
+              : e.action === "removed"
+                ? "removed"
+                : e.action === "enabled"
+                  ? "enabled"
+                  : "disabled";
+        this.toast(`${e.actor} ${verb} ${e.detail ?? e.path}`);
+      }
     });
     await listen("confirm-quit", () => (this.dialog = "quit"));
     void this.loadVersions();
@@ -145,14 +179,25 @@ class AppState {
 
   /** Polls session progress while anything is installing or running. */
   async pollSessions() {
-    if (this.#poll) clearTimeout(this.#poll);
-    try {
-      this.sessions = await api.sessions();
-    } catch {
-      // Transient; the next poll will retry.
+    if (this.#poll) {
+      clearTimeout(this.#poll);
+      this.#poll = null;
     }
-    const active = Object.values(this.sessions).some((s) => isActive(s));
-    if (active) this.#poll = setTimeout(() => void this.pollSessions(), 300);
+    const seq = ++this.#sessionPollSeq;
+    try {
+      const next = await api.sessions();
+      if (seq !== this.#sessionPollSeq) return;
+      this.sessions = next;
+    } catch {
+      if (seq !== this.#sessionPollSeq) return;
+    }
+    const vals = Object.values(this.sessions);
+    const preparing = vals.some((s) => s.phase.kind === "preparing");
+    const running = vals.some((s) => s.phase.kind === "running");
+    // Fast updates during downloads/preparing, light cadence while playing.
+    if (preparing || running) {
+      this.#poll = setTimeout(() => void this.pollSessions(), preparing ? 300 : 1500);
+    }
   }
 
   /** Tracks a background job; `onDone` runs once when it finishes. */
@@ -162,10 +207,20 @@ class AppState {
   }
 
   async pollJobs() {
-    if (this.#jobPoll) clearTimeout(this.#jobPoll);
+    if (this.#jobPoll) {
+      clearTimeout(this.#jobPoll);
+      this.#jobPoll = null;
+    }
+    const seq = ++this.#jobPollSeq;
     try {
-      this.jobs = await api.jobs();
+      const next = await api.jobs();
+      if (seq !== this.#jobPollSeq) return;
+      this.jobs = next;
     } catch {
+      if (seq !== this.#jobPollSeq) return;
+      if (this.#jobHandlers.size > 0 || this.jobs.some((j) => j.state.kind === "running")) {
+        this.#jobPoll = setTimeout(() => void this.pollJobs(), 800);
+      }
       return;
     }
     for (const job of this.jobs) {
@@ -176,8 +231,21 @@ class AppState {
         handler(job);
       }
     }
-    if (this.jobs.some((j) => j.state.kind === "running")) {
+    if (this.#jobHandlers.size > 0 || this.jobs.some((j) => j.state.kind === "running")) {
       this.#jobPoll = setTimeout(() => void this.pollJobs(), 400);
+    }
+  }
+
+  mergeManual(instanceId: string, items: ManualDownload[]) {
+    if (!items.length) return;
+    if (this.manual && this.manual.instanceId === instanceId) {
+      const seen = new Set(this.manual.items.map((x) => x.entry.file));
+      this.manual = {
+        instanceId,
+        items: [...this.manual.items, ...items.filter((x) => !seen.has(x.entry.file))],
+      };
+    } else {
+      this.manual = { instanceId, items };
     }
   }
 
@@ -223,16 +291,46 @@ class AppState {
         ? { label: "Stop", icon: "stop", run: () => void this.stop(i.id) }
         : { label: "Play", icon: "play_arrow", run: () => void this.play(i.id) },
       { label: "Instance settings", icon: "tune", run: () => { this.select(i.id); this.sheetOpen = true; } },
-      ...(i.loader === "horizon" ? [] : [{ label: "Mods and packs", icon: "extension", run: () => (this.route = { name: "content", id: i.id }) }]),
+      ...(i.loader === "horizon" ? [] : [
+        { label: "Mods and configs", icon: "extension", run: () => (this.route = { name: "content", id: i.id }) },
+        { label: i.coop_host || i.coop_guest ? "Co-op session" : "Co-op building", icon: "groups", run: () => (this.dialog = { coop: i.id }) },
+      ]),
       { label: "Game log", icon: "terminal", run: () => (this.route = { name: "logs", id: i.id }) },
       { label: "Open game folder", icon: "folder_open", run: () => void api.openFolder("instance", i.id).catch((e) => this.toast(errorText(e))) },
       "separator",
+      { label: i.pinned ? "Unpin" : "Pin to top", icon: "keep", run: () => void this.togglePin(i) },
+      { label: "Duplicate", icon: "content_copy", disabled: running, run: () => (this.dialog = { duplicate: i.id }) },
       { label: i.icon ? "Change picture" : "Choose picture", icon: "image", run: () => void this.chooseIcon(i.id) },
       ...(i.icon ? [{ label: "Use block", icon: "deployed_code", run: () => void this.clearIcon(i.id) }] : []),
       { label: "Back up worlds now", icon: "backup", disabled: running, run: () => void this.backupNow(i.id) },
       "separator",
       { label: "Delete", icon: "delete", danger: true, disabled: running, run: () => this.askDelete(i.id) },
     ];
+  }
+
+  async togglePin(i: Instance) {
+    try {
+      await api.setInstancePinned(i.id, !i.pinned);
+      await this.refreshInstances();
+      this.toast(i.pinned ? `Unpinned ${i.name}` : `Pinned ${i.name}`);
+    } catch (e) {
+      this.toast(errorText(e));
+    }
+  }
+
+  async duplicateInstance(id: string, name: string, includeWorlds: boolean) {
+    const copy = await api.duplicateInstance(id, name, includeWorlds);
+    await this.refreshInstances();
+    this.selectedId = copy.id;
+    this.toast(`Duplicated as ${copy.name}`);
+    return copy;
+  }
+
+  async changeInstanceVersion(id: string, gameVersion: string, loader: Instance["loader"], loaderVersion: string | null) {
+    const updated = await api.changeInstanceVersion(id, gameVersion, loader, loaderVersion);
+    this.#replace(updated);
+    this.toast(`Updated ${updated.name} to ${gameVersion}`);
+    return updated;
   }
 
   async backupNow(id: string) {
@@ -246,9 +344,9 @@ class AppState {
   }
 
   /** Plays `id`. Without an account the game opens in the official Minecraft Launcher. */
-  async play(id: string, repair = false) {
+  async play(id: string, repair = false, quickPlayWorld: string | null = null) {
     try {
-      await api.launch(id, repair);
+      await api.launch(id, repair, quickPlayWorld);
       void this.pollSessions();
     } catch (e) {
       this.toast(errorText(e));
@@ -269,6 +367,8 @@ class AppState {
   }
 
   async updateInstance(inst: Instance, patch: { name?: string; material?: string | null; overrides?: Overrides }) {
+    const seq = (this.#instSaveSeq.get(inst.id) ?? 0) + 1;
+    this.#instSaveSeq.set(inst.id, seq);
     try {
       const updated = await api.updateInstance(
         inst.id,
@@ -276,10 +376,14 @@ class AppState {
         patch.material === undefined ? inst.material : patch.material,
         patch.overrides ?? inst.overrides,
       );
-      this.#replace(updated);
+      if (this.#instSaveSeq.get(inst.id) === seq) this.#replace(updated);
     } catch (e) {
       this.toast(errorText(e));
     }
+  }
+
+  replaceInstance(updated: Instance) {
+    this.#replace(updated);
   }
 
   #replace(updated: Instance) {
@@ -320,6 +424,11 @@ class AppState {
     try {
       await api.deleteInstance(id);
       this.sheetOpen = false;
+      if ("id" in this.#route && this.#route.id === id) this.#route = { name: "home" };
+      this.#back = this.#back.filter((r) => !("id" in r && r.id === id));
+      this.#forward = this.#forward.filter((r) => !("id" in r && r.id === id));
+      if (this.manual?.instanceId === id) this.manual = null;
+      if (this.targetId === id) this.targetId = null;
       await this.refreshInstances();
       if (this.selectedId === id) this.selectedId = this.instances[0]?.id ?? null;
       this.toast(`Deleted ${name}`);
@@ -331,6 +440,7 @@ class AppState {
   #saveSeq = 0;
 
   async saveSettings(next: Settings) {
+    const prev = this.settings;
     this.settings = next;
     const seq = ++this.#saveSeq;
     try {
@@ -338,6 +448,7 @@ class AppState {
       // Ignore responses that a newer change has already superseded.
       if (seq === this.#saveSeq) this.settings = saved;
     } catch (e) {
+      if (seq === this.#saveSeq) this.settings = prev;
       this.toast(`Couldn't save settings: ${errorText(e)}`);
     }
   }

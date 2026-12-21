@@ -3,17 +3,40 @@
   import { glowColor, materialFor, tileColor } from "../lib/theme";
   import { theme } from "../lib/dark.svelte";
   import { duration, relative, date, bytes, span } from "../lib/format";
-  import { api, fileSrc, iconSrc, LOADER_NAMES, type Fix, type Overview } from "../lib/api";
-  import { installProject } from "../lib/install.svelte";
+  import { api, errorText, fileSrc, iconSrc, LOADER_NAMES, type Fix, type Overview } from "../lib/api";
+  import { installProject, installedVersion } from "../lib/install.svelte";
+  import { ambientGlow } from "../lib/blur";
   import Block from "./Block.svelte";
   import InstanceArt from "./InstanceArt.svelte";
   import WavyProgress from "./WavyProgress.svelte";
+  import ScreenshotLightbox from "./ScreenshotLightbox.svelte";
   import { fade, fly } from "svelte/transition";
   import { flip } from "svelte/animate";
   import { cubicOut } from "svelte/easing";
 
   let query = $state("");
   let now = $state(Date.now());
+  let searchEl = $state<HTMLInputElement>();
+  let lightboxPath = $state<string | null>(null);
+  let heroWorlds = $state<string[]>([]);
+
+  const SORT_KEY = "elysium.librarySort";
+  type LibrarySort = "recent" | "name" | "playtime" | "version";
+  let sortBy = $state<LibrarySort>(readSort());
+  function readSort(): LibrarySort {
+    try {
+      const v = localStorage.getItem(SORT_KEY);
+      return v === "name" || v === "playtime" || v === "version" ? v : "recent";
+    } catch {
+      return "recent";
+    }
+  }
+  function setSort(s: LibrarySort) {
+    sortBy = s;
+    try {
+      localStorage.setItem(SORT_KEY, s);
+    } catch {}
+  }
 
   // Grid or list; remembered on this computer only.
   const VIEW_KEY = "elysium.libraryView";
@@ -51,9 +74,45 @@
 
   const visible = $derived.by(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return app.instances;
-    return app.instances.filter((i) => i.name.toLowerCase().includes(q) || i.game_version.includes(q));
+    const list = q
+      ? app.instances.filter(
+          (i) =>
+            i.name.toLowerCase().includes(q) ||
+            i.game_version.toLowerCase().includes(q) ||
+            LOADER_NAMES[i.loader].toLowerCase().includes(q),
+        )
+      : [...app.instances];
+    list.sort((a, b) => {
+      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+      switch (sortBy) {
+        case "name":
+          return a.name.localeCompare(b.name);
+        case "playtime":
+          return b.playtime_secs - a.playtime_secs || a.name.localeCompare(b.name);
+        case "version":
+          return b.game_version.localeCompare(a.game_version, undefined, { numeric: true }) || a.name.localeCompare(b.name);
+        default: {
+          const al = a.last_played ?? "";
+          const bl = b.last_played ?? "";
+          return bl.localeCompare(al) || a.name.localeCompare(b.name);
+        }
+      }
+    });
+    return list;
   });
+
+  // Reset search if the last instance is removed.
+  $effect(() => {
+    if (app.instances.length === 0 && query) query = "";
+  });
+
+  function onkeydown(e: KeyboardEvent) {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f" && app.instances.length > 0) {
+      e.preventDefault();
+      searchEl?.focus();
+      searchEl?.select();
+    }
+  }
 
   // Live "playing for" counter while the game runs.
   $effect(() => {
@@ -134,16 +193,81 @@
     }
   }
 
-  // Stats and screenshots: refetched when the selection changes and when a session ends.
+  // Stats and screenshots: cached per instance so switching is instant, invalidated when
+  // a session finishes or content changes (never re-walked during preparing/running).
+  const overviewCache = new Map<string, { epoch: number; data: Overview }>();
   let overview = $state<Overview | null>(null);
+  let washGlow = $state<string | null>(null);
+  const reduceTransparency = $derived(!!(app.themePreview?.appearance ?? app.settings?.appearance)?.reduce_transparency);
+
   $effect(() => {
-    const id = inst?.id;
-    void phase;
-    if (!id) return;
+    const src = !reduceTransparency && inst ? iconSrc(inst) : null;
+    if (!src) {
+      washGlow = null;
+      return;
+    }
     let live = true;
-    api.instanceOverview(id).then((o) => live && (overview = o)).catch(() => live && (overview = null));
+    void ambientGlow(src).then((url) => live && (washGlow = url));
     return () => { live = false; };
   });
+
+  function refreshOverview(id: string) {
+    overviewCache.delete(id);
+    api.instanceOverview(id)
+      .then((o) => {
+        overviewCache.set(id, { epoch: app.overviewEpoch + installedVersion.n, data: o });
+        if (inst?.id === id) overview = o;
+      })
+      .catch(() => {});
+  }
+
+  $effect(() => {
+    const id = inst?.id;
+    const epoch = app.overviewEpoch + installedVersion.n;
+    if (!id) {
+      overview = null;
+      heroWorlds = [];
+      return;
+    }
+    const cached = overviewCache.get(id);
+    if (cached && cached.epoch === epoch) {
+      overview = cached.data;
+    } else {
+      overview = null;
+      let live = true;
+      api.instanceOverview(id)
+        .then((o) => {
+          overviewCache.set(id, { epoch, data: o });
+          if (live) overview = o;
+        })
+        .catch(() => live && (overview = null));
+      return () => { live = false; };
+    }
+  });
+
+  $effect(() => {
+    const cur = inst;
+    if (!cur || cur.loader === "horizon") {
+      heroWorlds = [];
+      return;
+    }
+    let live = true;
+    api.worlds(cur.id).then((w) => live && (heroWorlds = w)).catch(() => live && (heroWorlds = []));
+    return () => { live = false; };
+  });
+
+  function openWorldMenu(e: MouseEvent) {
+    const cur = inst;
+    if (!cur || !heroWorlds.length) return;
+    app.openMenu(
+      e,
+      heroWorlds.slice(0, 12).map((w) => ({
+        label: `Play “${w}”`,
+        icon: "public",
+        run: () => void app.play(cur.id, false, w),
+      })),
+    );
+  }
 
   const stats = $derived.by(() => {
     if (!inst) return [];
@@ -184,6 +308,8 @@
     return i.last_played ? `Created ${date(i.created)}.` : `Not played yet. Created ${date(i.created)}.`;
   }
 </script>
+
+<svelte:window {onkeydown} />
 
 <div class="home">
   {#if inst}
@@ -232,19 +358,35 @@
             <button class="btn xl filled state" onclick={() => app.play(inst.id)}>
               <span class="icon filled">play_arrow</span>Play
             </button>
+            {#if heroWorlds.length > 0 && inst.loader !== "horizon"}
+              <button class="icon-btn lg tonal state" title="Quick-play a world" aria-label="Quick-play a world" onclick={openWorldMenu}>
+                <span class="icon">public</span>
+              </button>
+            {/if}
           {/if}
           {#if inst.loader !== "horizon"}
             <button class="btn lg tonal state" onclick={() => (app.route = { name: "content", id: inst.id })}>
               <span class="icon">extension</span>Mods
             </button>
+            <button
+              class="btn lg tonal state"
+              class:coop-live={inst.coop_host || inst.coop_guest}
+              title={inst.coop_host ? "Co-op hosting is live" : inst.coop_guest ? "Connected to a Co-op build" : "Build this pack together with friends"}
+              onclick={() => (app.dialog = { coop: inst.id })}
+            >
+              <span class="icon">groups</span>{inst.coop_host || inst.coop_guest ? "Co-op" : "Co-op"}
+            </button>
           {/if}
           <button class="btn lg tonal state" onclick={() => (app.sheetOpen = true)}>
             <span class="icon">tune</span>Settings
           </button>
+          <button class="icon-btn lg tonal state" title={inst.pinned ? "Unpin instance" : "Pin instance"} aria-label={inst.pinned ? "Unpin instance" : "Pin instance"} onclick={() => app.togglePin(inst)}>
+            <span class="icon" class:filled={inst.pinned}>keep</span>
+          </button>
           <button class="icon-btn lg tonal state" title="Game log" aria-label="Game log" onclick={() => (app.route = { name: "logs", id: inst.id })}>
             <span class="icon">terminal</span>
           </button>
-          <button class="icon-btn lg tonal state" title="Open game folder" aria-label="Open game folder" onclick={() => api.openFolder("instance", inst.id).catch((e) => app.toast(String(e)))}>
+          <button class="icon-btn lg tonal state" title="Open game folder" aria-label="Open game folder" onclick={() => api.openFolder("instance", inst.id).catch((e) => app.toast(errorText(e)))}>
             <span class="icon">folder_open</span>
           </button>
         </div>
@@ -264,7 +406,7 @@
         <figure class="gallery" aria-label="Screenshots" in:fade={{ duration: 300 }}>
           <div class="frame">
             {#key s.path}
-              <button class="pic" title="Open {name}" aria-label="Open {name}" in:fade={{ duration: 220 }} onclick={() => api.openScreenshot(inst.id, name).catch((e) => app.toast(String(e)))}>
+              <button class="pic" title="View gallery ({name})" aria-label="Open screenshot gallery" in:fade={{ duration: 220 }} onclick={() => (lightboxPath = s.path)}>
                 <img src={fileSrc(s.path)} alt="" decoding="async" />
               </button>
             {/key}
@@ -280,10 +422,11 @@
         </figure>
       {/if}
       {#if inst.icon}
-        <!-- The pack's own picture fills the card's right side and fades into it. -->
-        <div class="wash" aria-hidden="true" in:fade={{ duration: 700 }}>
-          <img src={iconSrc(inst)} alt="" onerror={(e) => ((e.currentTarget as HTMLElement).hidden = true)} />
-        </div>
+        {#if washGlow}
+          <div class="wash" aria-hidden="true" in:fade={{ duration: 500 }}>
+            <img src={washGlow} alt="" />
+          </div>
+        {/if}
         <div class="backdrop" aria-hidden="true" in:fade={{ duration: 520 }}>
           <img src={iconSrc(inst)} alt="" onerror={(e) => ((e.currentTarget as HTMLElement).hidden = true)} />
         </div>
@@ -315,23 +458,34 @@
     <section class="library" aria-labelledby="library-title">
       <header>
         <h2 class="headline" id="library-title">Instances <span class="count">{app.instances.length}</span></h2>
-        <div class="segmented" role="group" aria-label="Show instances as">
-          <button class="state" aria-pressed={view === "grid"} title="Grid" aria-label="Grid" onclick={() => setView("grid")}><span class="icon">grid_view</span></button>
-          <button class="state" aria-pressed={view === "list"} title="List" aria-label="List" onclick={() => setView("list")}><span class="icon">view_list</span></button>
+        <div class="lib-controls">
+          {#if app.instances.length > 3 || query}
+            <label class="search">
+              <span class="icon">search</span>
+              <span class="sr-only">Search instances</span>
+              <input bind:this={searchEl} bind:value={query} placeholder="Search instances" />
+            </label>
+          {/if}
+          <select class="sort-select" value={sortBy} aria-label="Sort instances" onchange={(e) => setSort(e.currentTarget.value as LibrarySort)}>
+            <option value="recent">Recent</option>
+            <option value="name">Name</option>
+            <option value="playtime">Playtime</option>
+            <option value="version">Version</option>
+          </select>
+          <div class="segmented" role="group" aria-label="Show instances as">
+            <button class="state" aria-pressed={view === "grid"} title="Grid" aria-label="Grid" onclick={() => setView("grid")}><span class="icon">grid_view</span></button>
+            <button class="state" aria-pressed={view === "list"} title="List" aria-label="List" onclick={() => setView("list")}><span class="icon">view_list</span></button>
+          </div>
+          <button class="btn text state" onclick={() => (app.dialog = "coop")}>
+            <span class="icon">groups</span>Co-op
+          </button>
+          <button class="btn text state" onclick={() => (app.dialog = "import")}>
+            <span class="icon">move_to_inbox</span>Import
+          </button>
+          <button class="btn tonal state" onclick={() => (app.dialog = "new-instance")}>
+            <span class="icon">add</span>New instance
+          </button>
         </div>
-        {#if app.instances.length > 8}
-          <label class="search">
-            <span class="icon">search</span>
-            <span class="sr-only">Search instances</span>
-            <input bind:value={query} placeholder="Search instances" />
-          </label>
-        {/if}
-        <button class="btn text state" onclick={() => (app.dialog = "import")}>
-          <span class="icon">move_to_inbox</span>Import
-        </button>
-        <button class="btn tonal state" onclick={() => (app.dialog = "new-instance")}>
-          <span class="icon">add</span>New instance
-        </button>
       </header>
 
       {#if visible.length === 0}
@@ -356,7 +510,13 @@
                 <span class="swatch state" style:background={tileColor(m, theme.dark)}>
                   <InstanceArt inst={i} size={84} fill radius={28} />
                   {#if running}<span class="live">Playing</span>{/if}
-                  {#if i.pack?.source === "sync"}
+                  {#if i.pinned}
+                    <span class="badge pin" title="Pinned"><span class="icon filled">keep</span></span>
+                  {:else if i.coop_host}
+                    <span class="badge coop" title="Hosting Co-op build"><span class="icon">groups</span></span>
+                  {:else if i.coop_guest}
+                    <span class="badge coop" title="Co-op build ({i.pack?.name ?? 'connected'})"><span class="icon">groups</span></span>
+                  {:else if i.pack?.source === "sync"}
                     <span class="badge" title="Synced from {i.pack.name}"><span class="icon">sync</span></span>
                   {:else if i.shared}
                     <span class="badge" title="Shared with friends"><span class="icon">group</span></span>
@@ -387,25 +547,36 @@
           {#each visible as i, n (i.id)}
             {@const selected = inst?.id === i.id}
             {@const running = isActive(app.sessions[i.id])}
-            <button
-              class="row"
-              class:selected
-              aria-current={selected ? "true" : undefined}
+            <div
+              class="row-wrap"
               animate:flip={{ duration: 300, easing: cubicOut }}
               in:fly={{ y: 8, duration: 300, delay: Math.min(n, 16) * 18, easing: cubicOut }}
-              onclick={() => app.open(i)}
-              oncontextmenu={(e) => app.openMenu(e, app.instanceMenu(i))}
-              onkeydown={(e) => menuKey(e, i)}
             >
-              <span class="c-name">
-                <span class="thumb" style:background={tileColor(materialFor(i.material, i.name), theme.dark)}><InstanceArt inst={i} size={30} fill radius={10} /></span>
-                <span class="full">{i.name}</span>
-                {#if running}<span class="live inline">Playing</span>{/if}
-              </span>
-              <span class="muted">{loaderText(i)}</span>
-              <span class="muted">{i.last_played ? relative(i.last_played) : "Never"}</span>
-              <span class="muted c-num">{i.playtime_secs ? duration(i.playtime_secs) : "None"}</span>
-            </button>
+              <button
+                class="row"
+                class:selected
+                aria-current={selected ? "true" : undefined}
+                onclick={() => app.open(i)}
+                oncontextmenu={(e) => app.openMenu(e, app.instanceMenu(i))}
+                onkeydown={(e) => menuKey(e, i)}
+              >
+                <span class="c-name">
+                  <span class="thumb" style:background={tileColor(materialFor(i.material, i.name), theme.dark)}><InstanceArt inst={i} size={30} fill radius={10} /></span>
+                  <span class="full">{i.name}</span>
+                  {#if i.pinned}<span class="icon pin-inline filled" title="Pinned">keep</span>{/if}
+                  {#if i.coop_host || i.coop_guest}<span class="icon badge-inline coop" title={i.coop_host ? "Hosting Co-op" : "Co-op build"}>groups</span>{:else if i.pack?.source === "sync"}<span class="icon badge-inline" title="Synced from {i.pack.name}">sync</span>{:else if i.shared}<span class="icon badge-inline" title="Shared">group</span>{/if}
+                  {#if running}<span class="live inline">Playing</span>{/if}
+                </span>
+                <span class="muted">{loaderText(i)}</span>
+                <span class="muted">{i.last_played ? relative(i.last_played) : "Never"}</span>
+                <span class="muted c-num">{i.playtime_secs ? duration(i.playtime_secs) : "None"}</span>
+              </button>
+              {#if !running}
+                <button class="row-play icon-btn tonal state" title="Play {i.name}" aria-label="Play {i.name}" onclick={() => app.play(i.id)}>
+                  <span class="icon filled">play_arrow</span>
+                </button>
+              {/if}
+            </div>
           {/each}
         </div>
       {/if}
@@ -413,11 +584,20 @@
   {/if}
 </div>
 
+{#if lightboxPath && inst}
+  <ScreenshotLightbox
+    instanceId={inst.id}
+    initialPath={lightboxPath}
+    onclose={() => (lightboxPath = null)}
+    onchanged={() => refreshOverview(inst.id)}
+  />
+{/if}
+
 <style>
   .home {
     height: 100%;
     overflow-y: auto;
-    padding: 16px 40px 56px 8px;
+    padding: 16px 36px 56px 24px;
   }
 
   /* The stage: a neutral surface lit in the instance's colour, with the block
@@ -438,6 +618,7 @@
   .hero:not(.raised) { padding-right: 64px; }
   .copy { max-width: 680px; display: flex; flex-direction: column; }
   .btn.lg { height: 48px; padding: 0 22px 0 18px; font-size: 16px; font-weight: 650; gap: 8px; }
+  .btn.coop-live { color: #30d158; }
   .version {
     margin: 0 0 14px;
     font-size: 19px;
@@ -478,10 +659,8 @@
     width: 100%;
     height: 100%;
     object-fit: cover;
-    filter: blur(48px) saturate(1.4);
-    will-change: transform;
-    opacity: 0.32;
-    transform: scale(1.2);
+    opacity: 0.3;
+    transform: scale(1.1);
     -webkit-mask-image: linear-gradient(to right, transparent 10%, #000 70%);
     mask-image: linear-gradient(to right, transparent 10%, #000 70%);
   }
@@ -568,9 +747,23 @@
   }
 
   .library { margin-top: 64px; }
-  header { display: flex; align-items: center; gap: 16px; margin-bottom: 24px; }
-  header h2 { flex: 1; }
-  header .search { width: 240px; }
+  header { display: flex; align-items: center; gap: 16px; margin-bottom: 24px; flex-wrap: wrap; }
+  header h2 { flex: 1; min-width: 200px; }
+  .lib-controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .lib-controls .search { width: 220px; }
+  .sort-select {
+    appearance: none;
+    height: 36px;
+    padding: 0 30px 0 12px;
+    border: 0;
+    border-radius: 10px;
+    background: var(--fill) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath d='M3 4.5l3 3 3-3' stroke='%2386868b' stroke-width='1.6' fill='none' stroke-linecap='round'/%3E%3C/svg%3E") no-repeat right 10px center;
+    color: var(--label);
+    font: inherit;
+    font-size: 14px;
+    font-weight: 600;
+    cursor: pointer;
+  }
 
   .grid {
     list-style: none;
@@ -690,6 +883,20 @@
 
   /* List view: full names in columns. */
   .table { padding: 6px 8px; display: flex; flex-direction: column; }
+  .row-wrap { position: relative; display: flex; align-items: center; }
+  .row-wrap .row { flex: 1; min-width: 0; padding-right: 52px; }
+  .row-play {
+    position: absolute;
+    right: 8px;
+    width: 34px;
+    height: 34px;
+    opacity: 0;
+    transition: opacity 150ms var(--ease);
+  }
+  .row-play .icon { font-size: 20px; }
+  .row-wrap:hover .row-play, .row-play:focus-visible { opacity: 1; }
+  .pin-inline { font-size: 16px; color: var(--accent); flex: none; }
+  .badge-inline { font-size: 16px; color: var(--label-2); flex: none; }
   .row {
     appearance: none;
     border: 0;

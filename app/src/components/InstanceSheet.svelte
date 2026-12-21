@@ -2,21 +2,97 @@
 <script lang="ts">
   import { app, isActive } from "../lib/store.svelte";
   import { materialFor } from "../lib/theme";
-  import { api, errorText, type Instance, type Overrides } from "../lib/api";
+  import { api, errorText, LOADER_NAMES, type Backup, type Instance, type Loader, type LoaderVersion, type Overrides } from "../lib/api";
   import { save as saveDialog } from "@tauri-apps/plugin-dialog";
-
-  import type { Backup } from "../lib/api";
   import { date } from "../lib/format";
+  import { trapFocus } from "../lib/focus";
+  import MaterialPicker from "./MaterialPicker.svelte";
+  import InstanceArt from "./InstanceArt.svelte";
+  import MemoryFields from "./MemoryFields.svelte";
+  import JavaField from "./JavaField.svelte";
+  import Row from "./Row.svelte";
 
   let { inst }: { inst: Instance } = $props();
 
   let backups = $state<Backup[]>([]);
+  let showAllBackups = $state(false);
   let backingUp = $state(false);
   let restoring = $state<Backup | null>(null);
 
+  // Sharing: friends join with a code and get this instance's mods and configs.
+  let share = $state<{ code: string; opened: boolean; port: number } | null>(null);
+  let sharing = $state(false);
+  let shareError = $state<string | null>(null);
+  const synced = $derived(inst.pack?.source === "sync");
+
+  // Version / loader editor state.
+  let editingVersion = $state(false);
+  let editMc = $state("");
+  let editLoader = $state<Loader>("vanilla");
+  let editLoaderVersions = $state<LoaderVersion[] | null>(null);
+  let editLoaderVer = $state<string | null>(null);
+  let editLoaderErr = $state<string | null>(null);
+  let savingVersion = $state(false);
+  const editLoaders: Loader[] = ["vanilla", "fabric", "quilt", "forge", "neoforge"];
+
+  // Reset instance-specific local state whenever the shown instance changes.
   $effect(() => {
-    api.backups(inst.id).then((b) => (backups = b)).catch(() => {});
+    const id = inst.id;
+    backups = [];
+    showAllBackups = false;
+    restoring = null;
+    share = null;
+    shareError = null;
+    editingVersion = false;
+    let live = true;
+    api.backups(id).then((b) => live && (backups = b)).catch(() => {});
+    if (inst.shared) void startShare(id);
+    return () => { live = false; };
   });
+
+  $effect(() => {
+    if (!editingVersion) return;
+    const l = editLoader;
+    const v = editMc;
+    editLoaderVersions = null;
+    editLoaderErr = null;
+    if (l === "vanilla" || l === "horizon" || !v) {
+      editLoaderVer = null;
+      return;
+    }
+    let live = true;
+    api.loaderVersions(l, v)
+      .then((list) => {
+        if (!live) return;
+        editLoaderVersions = list;
+        if (!editLoaderVer || !list.some((x) => x.version === editLoaderVer)) {
+          editLoaderVer = (list.find((x) => x.stable) ?? list[0])?.version ?? null;
+        }
+      })
+      .catch((e) => live && (editLoaderErr = errorText(e)));
+    return () => { live = false; };
+  });
+
+  function beginEditVersion() {
+    editMc = inst.game_version;
+    editLoader = inst.loader;
+    editLoaderVer = inst.loader_version;
+    editingVersion = true;
+  }
+
+  async function saveVersion() {
+    if (!editMc) return;
+    if (editLoader !== "vanilla" && editLoader !== "horizon" && !editLoaderVer) return;
+    savingVersion = true;
+    try {
+      await app.changeInstanceVersion(inst.id, editMc, editLoader, editLoader === "vanilla" ? null : editLoaderVer);
+      editingVersion = false;
+    } catch (e) {
+      app.toast(errorText(e));
+    } finally {
+      savingVersion = false;
+    }
+  }
 
   async function backupNow() {
     backingUp = true;
@@ -52,21 +128,16 @@
       app.toast(errorText(e));
     }
   }
-  // Sharing: friends join with a code and get this instance's mods and configs.
-  let share = $state<{ code: string; opened: boolean; port: number } | null>(null);
-  let sharing = $state(false);
-  const synced = $derived(inst.pack?.source === "sync");
 
-  $effect(() => {
-    if (inst.shared && !share) void startShare();
-  });
-
-  async function startShare() {
+  async function startShare(targetId = inst.id) {
     sharing = true;
+    shareError = null;
     try {
-      share = await api.shareStart(inst.id);
+      const res = await api.shareStart(targetId);
+      if (inst.id === targetId) share = res;
       if (!inst.shared) void app.refreshInstances();
     } catch (e) {
+      if (inst.id === targetId) shareError = errorText(e);
       app.toast(errorText(e));
     } finally {
       sharing = false;
@@ -77,6 +148,7 @@
     try {
       await api.shareStop(inst.id);
       share = null;
+      shareError = null;
       await app.refreshInstances();
       app.toast("Stopped sharing. The old code no longer works.");
     } catch (e) {
@@ -101,30 +173,25 @@
     }
   }
 
-  import MaterialPicker from "./MaterialPicker.svelte";
-  import InstanceArt from "./InstanceArt.svelte";
-  import MemoryFields from "./MemoryFields.svelte";
-  import JavaField from "./JavaField.svelte";
-  import Row from "./Row.svelte";
-
-
   const running = $derived(isActive(app.sessions[inst.id]));
   const g = $derived(app.settings!);
   const o = $derived(inst.overrides);
+  const shownBackups = $derived(showAllBackups ? backups : backups.slice(0, 8));
+  const releaseVersions = $derived((app.manifest?.versions ?? []).filter((v) => v.type === "release" || v.id === inst.game_version));
 
   function set(patch: Partial<Overrides>) {
     void app.updateInstance(inst, { overrides: { ...o, ...patch } });
   }
+
+  const clamp = (n: number, lo: number, hi: number, fallback: number) => (Number.isFinite(n) ? Math.min(hi, Math.max(lo, Math.round(n))) : fallback);
 
   function close() {
     app.sheetOpen = false;
   }
 </script>
 
-<svelte:window onkeydown={(e) => e.key === "Escape" && close()} />
-
 <div class="scrim" onclick={close} role="presentation"></div>
-<div class="sheet" aria-labelledby="sheet-title" role="dialog" aria-modal="true">
+<div class="sheet" aria-labelledby="sheet-title" role="dialog" aria-modal="true" use:trapFocus>
   <header>
     <h2 class="title-l" id="sheet-title">{inst.name}</h2>
     <button class="icon-btn state" aria-label="Close" onclick={close}><span class="icon">close</span></button>
@@ -144,6 +211,62 @@
       />
       <span class="float">Name</span>
     </label>
+
+    {#if inst.loader !== "horizon"}
+      <section>
+        <h3 class="title-m">Version &amp; loader</h3>
+        <div class="group">
+          {#if !editingVersion}
+            <Row
+              title="Minecraft {inst.game_version}"
+              description={inst.loader === "vanilla" ? "Vanilla (no mod loader)" : `${LOADER_NAMES[inst.loader]} ${inst.loader_version ?? ""}`}
+            >
+              <button class="btn tonal state" disabled={running} onclick={beginEditVersion}>Change</button>
+            </Row>
+          {:else}
+            <div class="ver-edit">
+              <label class="ver-row">
+                <span class="body-m">Minecraft</span>
+                <select bind:value={editMc} aria-label="Minecraft version">
+                  {#each releaseVersions as v (v.id)}
+                    <option value={v.id}>{v.id}</option>
+                  {/each}
+                </select>
+              </label>
+              <div class="loaders" role="radiogroup" aria-label="Loader">
+                {#each editLoaders as l (l)}
+                  <button type="button" class="chip state" role="radio" aria-checked={editLoader === l} onclick={() => (editLoader = l)}>{LOADER_NAMES[l]}</button>
+                {/each}
+              </div>
+              {#if editLoader !== "vanilla"}
+                <label class="ver-row">
+                  <span class="body-m">{LOADER_NAMES[editLoader]}</span>
+                  {#if editLoaderErr}
+                    <span class="body-s err">{editLoaderErr}</span>
+                  {:else if editLoaderVersions === null}
+                    <span class="body-s muted">Loading…</span>
+                  {:else if editLoaderVersions.length === 0}
+                    <span class="body-s muted">Unavailable for {editMc}</span>
+                  {:else}
+                    <select bind:value={editLoaderVer} aria-label="{LOADER_NAMES[editLoader]} version">
+                      {#each editLoaderVersions.slice(0, 120) as lv (lv.version)}
+                        <option value={lv.version}>{lv.version}{lv.stable ? "" : " (beta)"}</option>
+                      {/each}
+                    </select>
+                  {/if}
+                </label>
+              {/if}
+              <div class="ver-actions">
+                <button class="btn text state" disabled={savingVersion} onclick={() => (editingVersion = false)}>Cancel</button>
+                <button class="btn filled state" disabled={savingVersion || (editLoader !== "vanilla" && !editLoaderVer)} onclick={saveVersion}>
+                  {savingVersion ? "Saving…" : "Save version"}
+                </button>
+              </div>
+            </div>
+          {/if}
+        </div>
+      </section>
+    {/if}
 
     <section>
       <h3 class="title-m">Picture</h3>
@@ -239,11 +362,11 @@
             {@const r = o.resolution}
             <div class="size">
               <label class="field">
-                <input type="number" min="320" max="7680" value={r.width} placeholder=" " onchange={(e) => set({ resolution: { ...r, width: +e.currentTarget.value || r.width } })} />
+                <input type="number" min="320" max="7680" value={r.width} placeholder=" " onchange={(e) => set({ resolution: { ...r, width: clamp(+e.currentTarget.value, 320, 7680, r.width) } })} />
                 <span class="float">Width</span>
               </label>
               <label class="field">
-                <input type="number" min="240" max="4320" value={r.height} placeholder=" " onchange={(e) => set({ resolution: { ...r, height: +e.currentTarget.value || r.height } })} />
+                <input type="number" min="240" max="4320" value={r.height} placeholder=" " onchange={(e) => set({ resolution: { ...r, height: clamp(+e.currentTarget.value, 240, 4320, r.height) } })} />
                 <span class="float">Height</span>
               </label>
             </div>
@@ -255,19 +378,40 @@
 
     {#if inst.loader !== "horizon"}
       <section>
-        <h3 class="title-m">Play together</h3>
+        <h3 class="title-m">Play together &amp; Co-op</h3>
         <div class="group">
+          <Row
+            title={inst.coop_host ? "Co-op building (live)" : inst.coop_guest ? "Co-op workspace" : "Co-op building"}
+            description={inst.coop_host
+              ? "Teammates with your co-op code can add/remove mods and edit configs live."
+              : inst.coop_guest
+                ? "Changes you make to mods and configs sync live to the co-op host."
+                : "Share a builder code with a friend so they can add/delete mods and edit configs with you."}
+          >
+            <button class="btn tonal state" onclick={() => { close(); app.dialog = { coop: inst.id }; }}>
+              {inst.coop_host || inst.coop_guest ? "Manage" : "Set up"}
+            </button>
+          </Row>
           {#if synced}
             <Row title="Synced from {inst.pack?.name}" description="Gets the owner's mod and config changes each time you play. Mods you add yourself are kept.">
               <button class="btn tonal state" disabled={running} onclick={syncNow}>Check now</button>
             </Row>
-          {:else if !inst.shared && !share}
-            <Row title="Share with friends" description="Friends join with a code. Every change you make to mods and configs reaches them the next time they play.">
-              <button class="btn tonal state" disabled={sharing} onclick={startShare}>{sharing ? "Starting" : "Share"}</button>
+          {:else if !inst.coop_guest && !inst.shared && !share}
+            <Row title="Share with friends (read-only)" description="Friends join with a code. Every change you make to mods and configs reaches them the next time they play.">
+              <button class="btn tonal state" disabled={sharing} onclick={() => startShare()}>{sharing ? "Starting" : "Share"}</button>
             </Row>
-          {:else}
-            <Row title="Share code" description={share ? "Friends paste this under Import, Join a friend's pack. Keep Elysium open so they can sync." : "Getting your share code"}>
-              <button class="btn tonal state" disabled={!share} onclick={() => share && navigator.clipboard.writeText(share.code).then(() => app.toast("Copied the share code"))}>Copy code</button>
+          {:else if !inst.coop_guest}
+            <Row
+              title="Read-only share code"
+              description={share
+                ? "Friends paste this under Import, Join a friend's pack. Keep Elysium open so they can sync."
+                : shareError ?? "Getting your share code…"}
+            >
+              {#if shareError && !share}
+                <button class="btn tonal state" disabled={sharing} onclick={() => startShare()}>Retry</button>
+              {:else}
+                <button class="btn tonal state" disabled={!share} onclick={() => share && navigator.clipboard.writeText(share.code).then(() => app.toast("Copied the share code")).catch(() => {})}>Copy code</button>
+              {/if}
             </Row>
             {#if share && !share.opened}
               <Row title="Friends on other networks" description="Your router didn't open port {share.port} by itself. Forward TCP port {share.port} to this PC in your router's settings, or have everyone use Tailscale. Friends on your Wi-Fi can join already." />
@@ -286,7 +430,7 @@
         <Row title="Back up now" description="Saves a copy of every world in this instance">
           <button class="btn tonal state" disabled={running || backingUp} onclick={backupNow}>{backingUp ? "Backing up" : "Back up"}</button>
         </Row>
-        {#each backups.slice(0, 8) as b (b.world + b.file)}
+        {#each shownBackups as b (b.world + b.file)}
           <Row title={b.world} description="{date(b.created)}, {new Date(b.created).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}, {(b.size / 1048576).toFixed(1)} MB">
             {#if restoring === b}
               <button class="btn text state" onclick={() => (restoring = null)}>Cancel</button>
@@ -296,12 +440,22 @@
             {/if}
           </Row>
         {/each}
+        {#if backups.length > 8}
+          <Row title="{backups.length} backups total">
+            <button class="btn text state" onclick={() => (showAllBackups = !showAllBackups)}>
+              {showAllBackups ? "Show fewer" : `Show all ${backups.length}`}
+            </button>
+          </Row>
+        {/if}
       </div>
     </section>
 
     <section>
       <h3 class="title-m">Maintenance</h3>
       <div class="group">
+      <Row title="Duplicate instance" description="Clone mods, configs and settings into a new instance">
+        <button class="btn tonal state" disabled={running} onclick={() => { close(); app.dialog = { duplicate: inst.id }; }}>Duplicate</button>
+      </Row>
       {#if inst.loader !== "horizon"}
         <Row title="Export as a Modrinth pack" description="Share this instance as a .mrpack others can import">
           <button class="btn tonal state" onclick={exportPack}>Export</button>
@@ -322,12 +476,22 @@
   .picture { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; margin-top: 10px; }
   .picture p { flex: 1; min-width: 140px; }
   .frame { width: 72px; height: 72px; display: grid; place-items: center; border-radius: 16px; background: var(--fill); }
+  .ver-edit { padding: 14px 0; display: flex; flex-direction: column; gap: 12px; }
+  .ver-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .ver-row select {
+    appearance: none; height: 34px; padding: 0 30px 0 12px; border: 0; border-radius: 10px; min-width: 160px;
+    background: var(--fill) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath d='M3 4.5l3 3 3-3' stroke='%2386868b' stroke-width='1.6' fill='none' stroke-linecap='round'/%3E%3C/svg%3E") no-repeat right 10px center;
+    color: var(--label); font: inherit; font-weight: 600; cursor: pointer;
+  }
+  .loaders { display: flex; flex-wrap: wrap; gap: 6px; }
+  .ver-actions { display: flex; justify-content: flex-end; gap: 8px; }
+  .err { color: var(--danger, #ff3b30); }
   .scrim {
     position: fixed;
     inset: 0;
     background: rgb(0 0 0 / 0.28);
     animation: fade 250ms linear;
-    z-index: 10;
+    z-index: 20;
   }
   .sheet {
     position: fixed;
@@ -340,8 +504,8 @@
     border-radius: var(--shape-xl);
     background: var(--bg);
     box-shadow: var(--shadow-float);
-    z-index: 11;
-    animation: slide 600ms var(--spring);
+    z-index: 21;
+    animation: slide 480ms var(--spring);
   }
   header { display: flex; align-items: center; justify-content: space-between; padding: 20px 16px 8px 28px; }
   .content { overflow-y: auto; padding: 12px 28px 28px; display: flex; flex-direction: column; gap: 28px; }

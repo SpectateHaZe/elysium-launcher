@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { trapFocus } from "../lib/focus";
+
   let {
     title,
     body,
@@ -11,10 +13,8 @@
   }: { title: string; body: string; confirm: string; danger?: boolean; checkbox?: string; checked?: boolean; onconfirm: () => void; oncancel: () => void } = $props();
 </script>
 
-<svelte:window onkeydown={(e) => e.key === "Escape" && oncancel()} />
-
 <div class="scrim" onclick={oncancel} role="presentation"></div>
-<div class="dialog" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-body">
+<div class="dialog" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-body" use:trapFocus>
   <h2 class="headline" id="confirm-title">{title}</h2>
   <p class="body-m muted" id="confirm-body">{body}</p>
   {#if checkbox}

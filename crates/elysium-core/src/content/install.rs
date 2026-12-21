@@ -8,7 +8,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
@@ -21,11 +21,16 @@ use super::{
 use crate::error::{Error, IoContext, Result};
 use crate::fsutil;
 use crate::http::{DownloadTask, Http, Verify};
-use crate::instance::Instance;
+use crate::instance::{Instance, ModLoader};
+use crate::java::safe_join;
 use crate::progress::Progress;
 
 const INDEX_FILE: &str = "content.json";
 const DISABLED: &str = ".disabled";
+
+/// Serialises `content.json` read-modify-write cycles so concurrent installs/updates
+/// never clobber each other's index entries.
+static INDEX_LOCK: Mutex<()> = Mutex::new(());
 
 /// What the launcher knows about a file it installed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -211,6 +216,27 @@ impl ContentService {
         world: Option<&str>,
         progress: Arc<Progress>,
     ) -> Result<InstallReport> {
+        self.install_with_replace(
+            instance, source, project_id, version_id, kind, world, None, progress,
+        )
+        .await
+    }
+
+    /// Same as [`Self::install`], additionally removing `replace_file` (e.g. when updating
+    /// an untracked or CurseForge-sourced mod via a Modrinth hash match) so duplicate JARs
+    /// are never left behind.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn install_with_replace(
+        &self,
+        instance: &Instance,
+        source: Source,
+        project_id: &str,
+        version_id: Option<&str>,
+        kind: ContentKind,
+        world: Option<&str>,
+        replace_file: Option<&str>,
+        progress: Arc<Progress>,
+    ) -> Result<InstallReport> {
         if kind == ContentKind::Modpack {
             return Err(Error::Invalid(
                 "modpacks are installed as new instances".into(),
@@ -220,7 +246,11 @@ impl ContentService {
             ContentKind::DataPack => {
                 let world = world
                     .ok_or_else(|| Error::Invalid("choose a world for the data pack".into()))?;
-                if world.is_empty() || world.contains(['/', '\\']) || world == ".." {
+                if world.is_empty()
+                    || world.contains(['/', '\\', ':'])
+                    || world == "."
+                    || world == ".."
+                {
                     return Err(Error::Invalid("invalid world name".into()));
                 }
                 format!("saves/{world}/datapacks")
@@ -228,7 +258,6 @@ impl ContentService {
             k => k.folder().to_owned(),
         };
 
-        let mut index = ContentIndex::load(instance)?;
         let mut report = InstallReport::default();
         let mut queue: VecDeque<(String, Option<String>, bool)> =
             VecDeque::from([(project_id.to_owned(), version_id.map(str::to_owned), true)]);
@@ -239,9 +268,18 @@ impl ContentService {
             if !seen.insert(pid.clone()) {
                 continue;
             }
-            // Dependencies already present are left alone.
-            if !top && index.find_project(source, &pid).is_some() {
-                continue;
+            // Dependencies already present on disk are left alone.
+            if !top {
+                let index = ContentIndex::load(instance)?;
+                if let Some(existing) = index.find_project(source, &pid) {
+                    let on = instance.game_dir().join(&existing.file);
+                    let off = instance
+                        .game_dir()
+                        .join(format!("{}{DISABLED}", existing.file));
+                    if on.exists() || off.exists() {
+                        continue;
+                    }
+                }
             }
             let version = match &vid {
                 Some(v) => match source {
@@ -325,11 +363,30 @@ impl ContentService {
                     self.http
                         .download_all(vec![task], 1, Verify::Hash, Arc::clone(&progress))
                         .await?;
-                    replace_previous(instance, &mut index, source, &pid, &rel)?;
                     let mut entry = entry;
                     entry.url = Some(url);
-                    index.upsert(entry.clone());
-                    index.save(instance)?;
+                    {
+                        let _guard = INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut index = ContentIndex::load(instance)?;
+                        replace_previous(instance, &mut index, source, &pid, &rel)?;
+                        if top
+                            && let Some(old_rel) = replace_file
+                            && old_rel != rel
+                            && let Ok(old_rel) = checked_rel(old_rel)
+                        {
+                            for path in [
+                                instance.game_dir().join(old_rel),
+                                instance.game_dir().join(format!("{old_rel}{DISABLED}")),
+                            ] {
+                                if path.is_file() {
+                                    let _ = std::fs::remove_file(&path);
+                                }
+                            }
+                            index.entries.retain(|e| e.file != old_rel);
+                        }
+                        index.upsert(entry.clone());
+                        index.save(instance)?;
+                    }
                     report.installed.push(entry);
                 }
                 None => {
@@ -377,41 +434,51 @@ impl ContentService {
             .and_then(|f| f.url.clone())
     }
 
-    /// Newer versions (from Modrinth) of the instance's installed files.
+    /// Newer versions (from Modrinth, plus CurseForge for CurseForge-tracked content)
+    /// of the instance's installed files.
     pub async fn check_updates(&self, instance: &Instance) -> Result<Vec<ContentUpdate>> {
-        let items = list(instance)?;
-        let mut by_hash = Vec::new();
-        for item in items.iter().filter(|i| {
-            i.entry.kind == ContentKind::Mod
-                || i.entry.kind == ContentKind::ResourcePack
-                || i.entry.kind == ContentKind::Shader
-        }) {
-            let sha1 = match &item.entry.sha1 {
-                Some(s) => s.clone(),
-                None => {
-                    let path = current_path(instance, &item.entry.file, item.enabled);
-                    // Unpacked resource and shader packs are folders: nothing to look up.
-                    if path.is_dir() {
-                        continue;
-                    }
-                    match fsutil::sha1_file(&path) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            // One locked or unreadable file shouldn't stop the whole check.
-                            tracing::warn!("skipping {} in update check: {e}", item.entry.file);
+        let inst = instance.clone();
+        let (items, by_hash) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let items = list(&inst)?;
+            let mut by_hash = Vec::new();
+            for (idx, item) in items.iter().enumerate() {
+                if !matches!(
+                    item.entry.kind,
+                    ContentKind::Mod | ContentKind::ResourcePack | ContentKind::Shader
+                ) {
+                    continue;
+                }
+                let sha1 = match &item.entry.sha1 {
+                    Some(s) => s.to_ascii_lowercase(),
+                    None => {
+                        let path = current_path(&inst, &item.entry.file, item.enabled);
+                        if path.is_dir() {
                             continue;
                         }
+                        match fsutil::sha1_file(&path) {
+                            Ok(s) => s.to_ascii_lowercase(),
+                            Err(e) => {
+                                tracing::warn!("skipping {} in update check: {e}", item.entry.file);
+                                continue;
+                            }
+                        }
                     }
-                }
-            };
-            by_hash.push((sha1, item));
-        }
+                };
+                by_hash.push((sha1, idx));
+            }
+            Ok((items, by_hash))
+        })
+        .await
+        .map_err(|e| Error::Invalid(format!("update check failed: {e}")))??;
+
         let mut updates = Vec::new();
+        let mut updated_files = HashSet::new();
+        let mod_loaders: Vec<&str> = match instance.config.loader {
+            ModLoader::Quilt => vec!["quilt", "fabric"],
+            l => l.modrinth_id().into_iter().collect(),
+        };
         let groups: [(ContentKind, Vec<&str>); 3] = [
-            (
-                ContentKind::Mod,
-                instance.config.loader.modrinth_id().into_iter().collect(),
-            ),
+            (ContentKind::Mod, mod_loaders),
             (ContentKind::ResourcePack, vec!["minecraft"]),
             (
                 ContentKind::Shader,
@@ -421,7 +488,7 @@ impl ContentService {
         for (kind, loaders) in groups {
             let hashes: Vec<String> = by_hash
                 .iter()
-                .filter(|(_, i)| i.entry.kind == kind)
+                .filter(|(_, idx)| items[*idx].entry.kind == kind)
                 .map(|(h, _)| h.clone())
                 .collect();
             if hashes.is_empty() || loaders.is_empty() {
@@ -431,10 +498,18 @@ impl ContentService {
                 .modrinth
                 .updates_by_hash(&hashes, &instance.config.game_version, &loaders)
                 .await?;
-            for (hash, item) in by_hash.iter().filter(|(_, i)| i.entry.kind == kind) {
+            for (hash, idx) in by_hash
+                .iter()
+                .filter(|(_, idx)| items[*idx].entry.kind == kind)
+            {
+                let item = &items[*idx];
                 if let Some(v) = latest.get(hash)
-                    && v.primary_file().and_then(|f| f.sha1.as_deref()) != Some(hash.as_str())
+                    && !v
+                        .primary_file()
+                        .and_then(|f| f.sha1.as_deref())
+                        .is_some_and(|s| s.eq_ignore_ascii_case(hash))
                 {
+                    updated_files.insert(item.entry.file.clone());
                     updates.push(ContentUpdate {
                         file: item.entry.file.clone(),
                         current: item.entry.version_number.clone(),
@@ -443,13 +518,90 @@ impl ContentService {
                 }
             }
         }
+        // Also check CurseForge-tracked items that didn't get a Modrinth update.
+        if let Some(cf) = &self.curseforge {
+            for item in &items {
+                if updated_files.contains(&item.entry.file)
+                    || item.entry.source != Some(Source::CurseForge)
+                {
+                    continue;
+                }
+                let Some(pid) = item.entry.project_id.as_deref() else {
+                    continue;
+                };
+                let Ok(versions) = cf
+                    .versions(
+                        pid,
+                        item.entry.kind,
+                        Some(&instance.config.game_version),
+                        Some(instance.config.loader),
+                    )
+                    .await
+                else {
+                    continue;
+                };
+                if let Some(best) = best_version(&versions)
+                    && item.entry.version_id.as_deref() != Some(best.id.as_str())
+                    && !best
+                        .primary_file()
+                        .and_then(|f| f.sha1.as_deref())
+                        .is_some_and(|s| {
+                            item.entry
+                                .sha1
+                                .as_deref()
+                                .is_some_and(|cur| cur.eq_ignore_ascii_case(s))
+                        })
+                {
+                    updates.push(ContentUpdate {
+                        file: item.entry.file.clone(),
+                        current: item.entry.version_number.clone(),
+                        latest: best.clone(),
+                    });
+                }
+            }
+        }
         Ok(updates)
     }
 }
 
+/// Copies a local `.jar` or `.zip` file into the instance's matching content folder.
+pub fn install_local_file(instance: &Instance, kind: ContentKind, src: &Path) -> Result<String> {
+    if !matches!(
+        kind,
+        ContentKind::Mod | ContentKind::ResourcePack | ContentKind::Shader
+    ) {
+        return Err(Error::Invalid("unsupported content type".into()));
+    }
+    if !src.is_file() {
+        return Err(Error::Invalid("that file doesn't exist".into()));
+    }
+    let name = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| Error::Invalid("invalid file name".into()))?;
+    let name = sanitize_file_name(name)?;
+    let ok_ext = match kind {
+        ContentKind::Mod => name.to_ascii_lowercase().ends_with(".jar"),
+        _ => name.to_ascii_lowercase().ends_with(".zip"),
+    };
+    if !ok_ext {
+        return Err(Error::Invalid(match kind {
+            ContentKind::Mod => "Mods must be .jar files".into(),
+            _ => "Packs must be .zip files".into(),
+        }));
+    }
+    let rel = format!("{}/{name}", kind.folder());
+    let dest = instance.game_dir().join(&rel);
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).at(parent)?;
+    }
+    std::fs::copy(src, &dest).at(src)?;
+    Ok(rel)
+}
+
 fn sanitize_file_name(name: &str) -> Result<String> {
     let name = name.trim();
-    if name.is_empty() || name.contains(['/', '\\']) || name == "." || name == ".." {
+    if name.is_empty() || name.contains(['/', '\\', ':']) || name == "." || name == ".." {
         return Err(Error::Invalid(format!(
             "refusing unsafe file name {name:?}"
         )));
@@ -566,16 +718,16 @@ pub fn list(instance: &Instance) -> Result<Vec<InstalledContent>> {
 }
 
 fn checked_rel(rel: &str) -> Result<&str> {
-    let ok = ["mods/", "resourcepacks/", "shaderpacks/"]
+    let Some(rest) = ["mods/", "resourcepacks/", "shaderpacks/"]
         .iter()
-        .any(|p| rel.starts_with(p))
-        && !rel.contains("..")
-        && !rel[rel.find('/').unwrap_or(0) + 1..].contains(['/', '\\']);
-    if ok {
-        Ok(rel)
-    } else {
-        Err(Error::Invalid(format!("not a content file: {rel}")))
+        .find_map(|p| rel.strip_prefix(p))
+    else {
+        return Err(Error::Invalid(format!("not a content file: {rel}")));
+    };
+    if rest.is_empty() || rest == "." || rest == ".." || rest.contains(['/', '\\', ':', '\0']) {
+        return Err(Error::Invalid(format!("not a content file: {rel}")));
     }
+    Ok(rel)
 }
 
 /// Enables or disables a file by adding/removing the `.disabled` suffix.
@@ -588,6 +740,14 @@ pub fn set_enabled(instance: &Instance, rel: &str, enabled: bool) -> Result<()> 
         std::fs::rename(&from, &to).at(&from)?;
     }
     Ok(())
+}
+
+/// Upserts a single entry into `content.json` under the process index lock.
+pub fn upsert_entry(instance: &Instance, entry: ContentEntry) -> Result<()> {
+    let _guard = INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut index = ContentIndex::load(instance)?;
+    index.upsert(entry);
+    index.save(instance)
 }
 
 /// Deletes a content file and forgets it.
@@ -603,6 +763,7 @@ pub fn remove(instance: &Instance, rel: &str) -> Result<()> {
             std::fs::remove_file(&path).at(&path)?;
         }
     }
+    let _guard = INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut index = ContentIndex::load(instance)?;
     index.entries.retain(|e| e.file != rel);
     index.save(instance)
@@ -616,6 +777,7 @@ pub fn collect_manual(
     downloads_dir: &Path,
 ) -> Result<Vec<String>> {
     let mut found = Vec::new();
+    let _guard = INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut index = ContentIndex::load(instance)?;
     let candidates: Vec<PathBuf> = std::fs::read_dir(downloads_dir)
         .map(|r| {
@@ -626,7 +788,15 @@ pub fn collect_manual(
         })
         .unwrap_or_default();
     for item in items {
-        let dest = instance.game_dir().join(&item.entry.file);
+        let allowed_prefix = ["mods/", "resourcepacks/", "shaderpacks/", "saves/"]
+            .iter()
+            .any(|p| item.entry.file.starts_with(p));
+        if !allowed_prefix || item.entry.file.contains(['\\', ':']) {
+            continue;
+        }
+        let Ok(dest) = safe_join(&instance.game_dir(), &item.entry.file) else {
+            continue;
+        };
         if dest.exists() {
             found.push(item.title.clone());
             continue;
@@ -692,6 +862,9 @@ mod tests {
         set_enabled(&inst, "mods/sodium.jar", true).unwrap();
         assert!(set_enabled(&inst, "../evil.jar", true).is_err());
         assert!(remove(&inst, "mods/../../x").is_err());
+        assert!(remove(&inst, "mods/").is_err());
+        assert!(remove(&inst, "mods/.").is_err());
+        assert!(mods.is_dir(), "refusing empty/dot target keeps mods folder");
 
         // Manual pickup: a renamed duplicate is still found by hash.
         let downloads = dir.path().join("Downloads");

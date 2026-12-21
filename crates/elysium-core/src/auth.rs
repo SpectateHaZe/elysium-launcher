@@ -163,7 +163,8 @@ impl MicrosoftAuth {
         }
         let body: Value = resp.json().await.unwrap_or(Value::Null);
         match body.get("error").and_then(Value::as_str) {
-            Some("authorization_pending" | "slow_down") => Ok(None),
+            Some("authorization_pending") => Ok(None),
+            Some("slow_down") => Err(Error::Invalid("__slow_down__".into())),
             Some("authorization_declined") => Err(Error::Invalid("Sign-in was cancelled.".into())),
             Some("expired_token") => Err(Error::Invalid(
                 "The code expired. Start signing in again.".into(),
@@ -196,10 +197,24 @@ impl MicrosoftAuth {
                     "The code expired. Start signing in again.".into(),
                 ));
             }
-            tokio::time::sleep(Duration::from_secs(interval)).await;
+            // Sleep in short slices so cancellation responds right away.
+            let wake = std::time::Instant::now() + Duration::from_secs(interval);
+            while std::time::Instant::now() < wake {
+                if cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                let rem = wake.saturating_duration_since(std::time::Instant::now());
+                tokio::time::sleep(rem.min(Duration::from_millis(250))).await;
+            }
+            if cancelled() {
+                return Err(Error::Cancelled);
+            }
             match self.poll(code).await {
                 Ok(Some(done)) => return Ok(done),
                 Ok(None) => {}
+                Err(Error::Invalid(m)) if m == "__slow_down__" => {
+                    interval = (interval + 5).min(30);
+                }
                 // Transient network trouble: back off and keep waiting.
                 Err(Error::Http(_)) => interval = (interval + 2).min(15),
                 Err(e) => return Err(e),
@@ -221,7 +236,13 @@ impl MicrosoftAuth {
             ])
             .send()
             .await?;
-        if !resp.status().is_success() {
+        let status = resp.status();
+        if !status.is_success() {
+            if status.is_server_error() || status.as_u16() == 429 {
+                return Err(Error::Invalid(format!(
+                    "Microsoft's sign-in servers are busy ({status}). Try again in a moment."
+                )));
+            }
             return Err(Error::Invalid(
                 "Your Microsoft sign-in expired. Sign in again.".into(),
             ));

@@ -20,11 +20,10 @@
     left: 50%;
     bottom: 24px;
     transform: translateX(-50%);
-    z-index: 30;
+    z-index: 100;
     min-width: 280px;
     max-width: 560px;
     min-height: 48px;
-    padding: 6px 8px 6px 16px;
     display: flex;
     align-items: center;
     gap: 8px;

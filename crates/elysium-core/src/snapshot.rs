@@ -103,11 +103,27 @@ pub fn verify(instance: &Instance) -> Result<()> {
     Ok(())
 }
 
+/// Moves `from` to `to`, falling back to copy+remove when they live on different drives
+/// (e.g. a linked instance on `D:\` while Elysium's data dir is on `C:\`).
+fn move_entry(from: &std::path::Path, to: &std::path::Path) -> Result<()> {
+    if std::fs::rename(from, to).is_ok() {
+        return Ok(());
+    }
+    if from.is_dir() {
+        crate::import::copy_tree(from, to)?;
+        std::fs::remove_dir_all(from).at(from)?;
+    } else {
+        std::fs::copy(from, to).at(from)?;
+        std::fs::remove_file(from).at(from)?;
+    }
+    Ok(())
+}
+
 /// Puts the instance back the way it was when the snapshot was taken. The current state
 /// is moved aside first and put back if anything fails. The snapshot and any newer ones
 /// are used up.
 pub fn restore(instance: &Instance, id: &str) -> Result<()> {
-    if id.is_empty() || id.contains(['/', '\\', '.']) {
+    if id.is_empty() || id.contains(['/', '\\', '.', ':']) {
         return Err(crate::Error::Invalid("not a snapshot".into()));
     }
     let dir = root(instance).join(id);
@@ -124,7 +140,7 @@ pub fn restore(instance: &Instance, id: &str) -> Result<()> {
         for (from, to) in moved.iter().rev() {
             let _ = std::fs::remove_dir_all(from);
             let _ = std::fs::remove_file(from);
-            let _ = std::fs::rename(to, from);
+            let _ = move_entry(to, from);
         }
     };
     let result = (|| -> Result<_> {
@@ -132,7 +148,7 @@ pub fn restore(instance: &Instance, id: &str) -> Result<()> {
         current.push(instance.dir.join(INDEX_FILE));
         for path in current.iter().filter(|p| p.exists()) {
             let to = aside.join(path.file_name().unwrap_or_default());
-            std::fs::rename(path, &to).at(path)?;
+            move_entry(path, &to)?;
             moved.push((path.clone(), to));
         }
         for f in FOLDERS {

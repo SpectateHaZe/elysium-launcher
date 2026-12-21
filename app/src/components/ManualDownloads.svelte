@@ -4,33 +4,44 @@
   import { app } from "../lib/store.svelte";
   import { api, errorText } from "../lib/api";
   import { installedVersion } from "../lib/install.svelte";
+  import { trapFocus } from "../lib/focus";
 
   const m = $derived(app.manual!);
   let found = $state<Set<string>>(new Set());
   let folder = $state<string | null>(null);
 
+  const remaining = $derived(m.items.filter((i) => !found.has(i.title)).length);
+
   $effect(() => {
     const current = m;
+    let live = true;
+    let timer: ReturnType<typeof setInterval> | null = null;
     const tick = async () => {
       try {
         const r = await api.manualCheck(current.instanceId, current.items);
+        if (!live) return;
         folder = r.downloads_dir;
         if (r.found.length !== found.size) installedVersion.bump();
         found = new Set(r.found);
+        if (current.items.every((i) => r.found.includes(i.title)) && timer) {
+          clearInterval(timer);
+          timer = null;
+        }
       } catch (e) {
-        app.toast(errorText(e));
+        if (live) app.toast(errorText(e));
       }
     };
     void tick();
-    const t = setInterval(tick, 2000);
-    return () => clearInterval(t);
+    timer = setInterval(tick, 2000);
+    return () => {
+      live = false;
+      if (timer) clearInterval(timer);
+    };
   });
-
-  const remaining = $derived(m.items.filter((i) => !found.has(i.title)).length);
 </script>
 
 <div class="scrim" role="presentation"></div>
-<div class="dialog" role="dialog" aria-modal="true" aria-labelledby="manual-title">
+<div class="dialog" role="dialog" aria-modal="true" aria-labelledby="manual-title" use:trapFocus>
   <h2 class="title-l" id="manual-title">{remaining === 0 ? "All files are in place" : `Download ${remaining} file${remaining === 1 ? "" : "s"} from CurseForge`}</h2>
   <p class="body-m muted">
     {#if remaining === 0}
@@ -40,7 +51,7 @@
     {/if}
   </p>
   <ul class="group">
-    {#each m.items as item (item.title)}
+    {#each m.items as item (item.entry.file)}
       {@const done = found.has(item.title)}
       <li>
         <span class="icon status" class:done>{done ? "check_circle" : "download"}</span>
@@ -49,7 +60,7 @@
           <span class="body-s muted">{item.file_name}</span>
         </div>
         {#if !done}
-          <button class="btn tonal state" onclick={() => api.openUrl(item.page_url)}>Open page</button>
+          <button class="btn tonal state" onclick={() => api.openUrl(item.page_url).catch((e) => app.toast(errorText(e)))}>Open page</button>
         {/if}
       </li>
     {/each}

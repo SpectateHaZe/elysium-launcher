@@ -38,11 +38,26 @@ pub fn build_command(
     session: &LaunchSession,
     settings: &EffectiveSettings,
 ) -> LaunchCommand {
+    build_command_with_quick_play(prepared, instance, session, settings, None)
+}
+
+/// Builds the full Java command line for `instance`, optionally jumping straight into a
+/// singleplayer world (`--quickPlaySingleplayer` on Minecraft 1.20+).
+pub fn build_command_with_quick_play(
+    prepared: &Prepared,
+    instance: &Instance,
+    session: &LaunchSession,
+    settings: &EffectiveSettings,
+    quick_play_world: Option<&str>,
+) -> LaunchCommand {
     let version = &prepared.version;
     let game_dir = instance.game_dir();
     let mut env = Environment::current();
     if settings.resolution.is_some() {
         env = env.with_feature("has_custom_resolution", true);
+    }
+    if quick_play_world.is_some() {
+        env = env.with_feature("is_quick_play_singleplayer", true);
     }
 
     let sep = if cfg!(windows) { ";" } else { ":" };
@@ -87,6 +102,9 @@ pub fn build_command(
     if let Some(r) = settings.resolution {
         vars.insert("resolution_width", r.width.to_string());
         vars.insert("resolution_height", r.height.to_string());
+    }
+    if let Some(world) = quick_play_world {
+        vars.insert("quickPlaySingleplayer", world.to_owned());
     }
 
     let mut jvm = vec![
@@ -253,10 +271,12 @@ pub async fn run(
     if let (Some(data), Some(mut stdin)) = (command.stdin.clone(), child.stdin.take()) {
         use tokio::io::AsyncWriteExt;
         // Dropping `stdin` closes it, which tells the game the input is complete.
-        stdin
-            .write_all(data.as_bytes())
-            .await
-            .at(&command.program)?;
+        // Ignore BrokenPipe (process exited early) so we still collect its logs/exit code.
+        if let Err(e) = stdin.write_all(data.as_bytes()).await
+            && e.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            return Err(e).at(&command.program);
+        }
     }
     let mut readers = Vec::new();
     if let Some(out) = child.stdout.take() {
@@ -268,7 +288,7 @@ pub async fn run(
 
     let (status, killed) = tokio::select! {
         status = child.wait() => (status.at(&command.program)?, false),
-        _ = kill => {
+        Ok(()) = kill => {
             // Best effort: the process may already be exiting.
             let _ = child.start_kill();
             (child.wait().await.at(&command.program)?, true)
@@ -285,17 +305,23 @@ pub async fn run(
 }
 
 async fn pump<R: tokio::io::AsyncRead + Unpin>(
-    reader: BufReader<R>,
+    mut reader: BufReader<R>,
     on_log: Arc<dyn Fn(LogLine) + Send + Sync>,
 ) {
     let mut parser = LogParser::default();
-    let mut lines = reader.lines();
+    let mut buf = Vec::with_capacity(512);
     loop {
-        match lines.next_line().await {
-            Ok(Some(line)) => parser.feed(&line).into_iter().for_each(|l| on_log(l)),
-            Ok(None) => break,
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf).await {
+            Ok(0) => break,
+            Ok(_) => {
+                while matches!(buf.last(), Some(b'\n' | b'\r')) {
+                    buf.pop();
+                }
+                let line = String::from_utf8_lossy(&buf);
+                parser.feed(&line).into_iter().for_each(|l| on_log(l));
+            }
             Err(e) => {
-                // Non-UTF-8 output: report once and stop reading this stream.
                 tracing::warn!("stopped reading game output: {e}");
                 break;
             }

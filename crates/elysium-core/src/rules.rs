@@ -125,8 +125,12 @@ impl Environment {
 }
 
 fn os_version() -> String {
-    // Only used for the macOS 10.5 rules in very old versions, so a best effort is fine.
-    std::env::var("ELYSIUM_OS_VERSION").unwrap_or_default()
+    if let Ok(v) = std::env::var("ELYSIUM_OS_VERSION")
+        && !v.is_empty()
+    {
+        return v;
+    }
+    sysinfo::System::os_version().unwrap_or_default()
 }
 
 impl Rule {

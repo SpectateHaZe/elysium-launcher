@@ -103,7 +103,7 @@ pub async fn install_version(
 
     for lib in version.libraries.iter().filter(|l| l.is_allowed(&env)) {
         if let Some((rel, artifact)) = lib.artifact() {
-            let path = paths.libraries_dir().join(&rel);
+            let path = java::safe_join(&paths.libraries_dir(), &rel)?;
             // Loader installers generate some libraries locally; they have no URL.
             if !artifact.url.is_empty() {
                 tasks.push(artifact_task(&artifact, path.clone()));
@@ -113,7 +113,7 @@ pub async fn install_version(
             }
         }
         if let Some((rel, artifact)) = lib.native_artifact(&env) {
-            let path = paths.libraries_dir().join(&rel);
+            let path = java::safe_join(&paths.libraries_dir(), &rel)?;
             tasks.push(artifact_task(artifact, path.clone()));
             let exclude = lib
                 .extract

@@ -3,20 +3,24 @@
   import { app } from "../lib/store.svelte";
   import { api, errorText, LOADER_NAMES, type ContentKind, type ProjectHit, type SearchQuery, type SortOrder, type SourceFilter } from "../lib/api";
   import { installProject, pending, key, installedVersion, KIND_LABELS, compactNumber } from "../lib/install.svelte";
+  import { trapFocus } from "../lib/focus";
   import ProjectSheet from "./ProjectSheet.svelte";
 
+  const PAGE_SIZE = 24;
   const kinds: ContentKind[] = ["mod", "modpack", "resourcepack", "shader", "datapack"];
   let kind = $state<ContentKind>("mod");
   let source = $state<SourceFilter>("all");
   let sort = $state<SortOrder>("relevance");
   let query = $state("");
   let hits = $state<ProjectHit[]>([]);
+  let pageIndex = $state(0);
   let total = $state(0);
   let loading = $state(false);
   let error = $state<string | null>(null);
   let open = $state<ProjectHit | null>(null);
   let installed = $state<Set<string>>(new Set());
-  let worldPick = $state<{ hit: ProjectHit; worlds: string[] } | null>(null);
+  let worldPick = $state<{ hit: ProjectHit; versionId: string | null; worlds: string[] } | null>(null);
+  let searchEl = $state<HTMLInputElement>();
 
   // Java instances only; Horizon has its own mod system.
   const javaInstances = $derived(app.instances.filter((i) => i.loader !== "horizon"));
@@ -33,30 +37,47 @@
   $effect(() => {
     void installedVersion.n;
     const id = app.targetId;
-    if (!id) return;
-    api.contentList(id).then((items) => {
-      installed = new Set(items.filter((i) => i.entry.source && i.entry.project_id).map((i) => `${i.entry.source}:${i.entry.project_id}`));
-    }).catch(() => {});
+    if (!id) {
+      installed = new Set();
+      return;
+    }
+    let live = true;
+    api.contentList(id)
+      .then((items) => {
+        if (live) {
+          installed = new Set(items.filter((i) => i.entry.source && i.entry.project_id).map((i) => `${i.entry.source}:${i.entry.project_id}`));
+        }
+      })
+      .catch(() => {});
+    return () => { live = false; };
   });
 
   let seq = 0;
   async function run(append = false) {
     const mine = ++seq;
+    const nextPage = append ? pageIndex + 1 : 0;
     loading = true;
     error = null;
+    if (!append) hits = [];
     const q: SearchQuery = {
       query: query.trim(),
       kind,
       game_version: kind === "modpack" ? null : target?.game_version ?? null,
       loader: kind === "modpack" || !target ? null : target.loader,
       sort,
-      offset: append ? hits.length : 0,
-      limit: 24,
+      offset: nextPage * PAGE_SIZE,
+      limit: PAGE_SIZE,
     };
     try {
       const page = await api.search(source, q);
       if (mine !== seq) return;
-      hits = append ? [...hits, ...page.hits] : page.hits;
+      if (append) {
+        const seen = new Set(hits.map(key));
+        hits = [...hits, ...page.hits.filter((h) => !seen.has(key(h)))];
+      } else {
+        hits = page.hits;
+      }
+      pageIndex = nextPage;
       total = page.total;
     } catch (e) {
       if (mine === seq) error = errorText(e);
@@ -73,20 +94,38 @@
     return () => clearTimeout(t);
   });
 
-  async function get(hit: ProjectHit) {
+  async function get(hit: ProjectHit, versionId: string | null = null) {
     if (hit.kind === "datapack") {
       if (!app.targetId) return;
-      const worlds = await api.worlds(app.targetId);
-      if (worlds.length === 0) {
-        app.toast("Data packs go into a world. Play this instance once and create a world first.");
-        return;
+      try {
+        const worlds = await api.worlds(app.targetId);
+        if (worlds.length === 0) {
+          app.toast("Data packs go into a world. Play this instance once and create a world first.");
+          return;
+        }
+        worldPick = { hit, versionId, worlds };
+      } catch (e) {
+        app.toast(errorText(e));
       }
-      worldPick = { hit, worlds };
       return;
     }
-    void installProject(hit);
+    void installProject(hit, versionId);
+  }
+
+  function onkeydown(e: KeyboardEvent) {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
+      e.preventDefault();
+      searchEl?.focus();
+      searchEl?.select();
+    } else if (e.key === "Escape" && worldPick) {
+      e.preventDefault();
+      e.stopPropagation();
+      worldPick = null;
+    }
   }
 </script>
+
+<svelte:window {onkeydown} />
 
 <div class="scroll">
   <div class="page">
@@ -96,15 +135,19 @@
       <label class="search wide">
         <span class="icon">search</span>
         <span class="sr-only">Search {KIND_LABELS[kind].toLowerCase()}</span>
-        <input bind:value={query} placeholder="Search {KIND_LABELS[kind].toLowerCase()}" />
+        <input bind:this={searchEl} bind:value={query} placeholder="Search {KIND_LABELS[kind].toLowerCase()} (Ctrl+F)" />
       </label>
       {#if kind !== "modpack"}
         <label class="target">
           <span class="body-s muted">Install into</span>
-          <select bind:value={app.targetId} aria-label="Install into">
-            {#each javaInstances as i (i.id)}
-              <option value={i.id}>{i.name}</option>
-            {/each}
+          <select bind:value={app.targetId} aria-label="Install into" disabled={javaInstances.length === 0}>
+            {#if javaInstances.length === 0}
+              <option value={null}>No Java instances</option>
+            {:else}
+              {#each javaInstances as i (i.id)}
+                <option value={i.id}>{i.name}</option>
+              {/each}
+            {/if}
           </select>
         </label>
       {/if}
@@ -135,6 +178,7 @@
       <p class="body-m muted context">
         Showing {KIND_LABELS[kind].toLowerCase()} for Minecraft {target.game_version}{kind === "mod" && target.loader !== "vanilla" ? ` with ${LOADER_NAMES[target.loader]}` : ""}.
         {#if kind === "mod" && target.loader === "vanilla"}This instance has no mod loader, so mods won't load in it.{/if}
+        {#if target.coop_guest}Co-op build: anything you install here is pushed live to the host.{/if}
       </p>
     {:else if kind !== "modpack" && !target}
       <p class="body-m muted context">Create an instance to install {KIND_LABELS[kind].toLowerCase()} into.</p>
@@ -148,6 +192,18 @@
 
     {#if error}
       <p class="body-l error">{error}</p>
+    {:else if loading && hits.length === 0}
+      <ul class="results" aria-busy="true" aria-label="Loading results">
+        {#each [0, 1, 2, 3, 4, 5] as n (n)}
+          <li class="skel">
+            <span class="skel-icon"></span>
+            <span class="skel-lines">
+              <span class="skel-bar title"></span>
+              <span class="skel-bar sub"></span>
+            </span>
+          </li>
+        {/each}
+      </ul>
     {:else if !loading && hits.length === 0}
       <p class="body-l muted empty">{query.trim() ? `Nothing matches “${query.trim()}”.` : "Nothing to show yet."}</p>
     {/if}
@@ -198,12 +254,12 @@
 {#if worldPick}
   {@const wp = worldPick}
   <div class="scrim" role="presentation" onclick={() => (worldPick = null)}></div>
-  <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="world-title">
+  <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="world-title" use:trapFocus>
     <h2 class="title-l" id="world-title">Add {wp.hit.title} to which world?</h2>
     <ul class="worlds">
       {#each wp.worlds as w (w)}
         <li>
-          <button class="btn tonal state" onclick={() => { worldPick = null; void installProject(wp.hit, null, w); }}>{w}</button>
+          <button class="btn tonal state" onclick={() => { worldPick = null; void installProject(wp.hit, wp.versionId, w); }}>{w}</button>
         </li>
       {/each}
     </ul>
@@ -213,7 +269,7 @@
 
 <style>
   .scroll { height: 100%; overflow-y: auto; }
-  .page { padding: 48px 40px 64px 8px; }
+  .page { padding: 48px 36px 64px 24px; }
   .big { font-size: 56px; margin-bottom: 24px; }
   .toolbar { display: flex; gap: 16px; align-items: center; }
   .search.wide { flex: 1; height: 48px; border-radius: 14px; }
@@ -274,8 +330,15 @@
   .row:hover .name { color: var(--accent); }
   .side { display: flex; flex-direction: column; align-items: flex-end; gap: 8px; flex: none; }
   .badge { font-size: 11px; font-weight: 700; letter-spacing: 0.01em; color: var(--label-3); }
-  .badge.modrinth { color: #1bd96a; }
+  .badge.modrinth { color: var(--success, #118a43); }
   .badge.curseforge { color: #f16436; }
+  .skel { pointer-events: none; }
+  .skel-icon { width: 64px; height: 64px; border-radius: 15px; background: var(--fill); flex: none; animation: shimmer 1.2s ease-in-out infinite; }
+  .skel-lines { flex: 1; display: flex; flex-direction: column; gap: 10px; }
+  .skel-bar { height: 14px; border-radius: 7px; background: var(--fill); animation: shimmer 1.2s ease-in-out infinite; }
+  .skel-bar.title { width: 34%; height: 18px; }
+  .skel-bar.sub { width: 68%; }
+  @keyframes shimmer { 50% { opacity: 0.45; } }
   /* The App Store's "Get" button. */
   .get {
     appearance: none;

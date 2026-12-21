@@ -199,8 +199,17 @@ pub(crate) fn safe_join(base: &Path, relative: &str) -> Result<PathBuf> {
 }
 
 /// Information about a Java installation, from `java -XshowSettings:properties -version`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct JavaInfo {
+    pub version: String,
+    pub major: u32,
+    pub arch: String,
+}
+
+/// A Java installation discovered on the system.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DiscoveredJava {
+    pub path: PathBuf,
     pub version: String,
     pub major: u32,
     pub arch: String,
@@ -208,7 +217,23 @@ pub struct JavaInfo {
 
 /// Runs the given Java binary to find its version. Used to validate custom Java paths.
 pub async fn probe(java: &Path) -> Result<JavaInfo> {
-    let mut cmd = tokio::process::Command::new(java);
+    // On Windows, `javaw.exe` (GUI subsystem) often suppresses stderr on Java 8 / some
+    // builds; probe the sibling `java.exe` when present.
+    let probe_bin = if cfg!(windows)
+        && java
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("javaw.exe"))
+    {
+        let sibling = java.with_file_name("java.exe");
+        if sibling.is_file() {
+            sibling
+        } else {
+            java.to_owned()
+        }
+    } else {
+        java.to_owned()
+    };
+    let mut cmd = tokio::process::Command::new(&probe_bin);
     cmd.args(["-XshowSettings:properties", "-version"])
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
@@ -216,7 +241,7 @@ pub async fn probe(java: &Path) -> Result<JavaInfo> {
     let out = tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output())
         .await
         .map_err(|_| Error::Invalid(format!("{} did not respond", java.display())))?
-        .at(java)?;
+        .at(&probe_bin)?;
     let text = String::from_utf8_lossy(&out.stderr);
     parse_properties(&text).ok_or_else(|| {
         Error::Invalid(format!(
@@ -224,6 +249,104 @@ pub async fn probe(java: &Path) -> Result<JavaInfo> {
             java.display()
         ))
     })
+}
+
+/// Searches standard install folders and `PATH` for Java runtimes on this machine.
+pub async fn discover() -> Vec<DiscoveredJava> {
+    let candidates = tokio::task::spawn_blocking(candidate_paths)
+        .await
+        .unwrap_or_default();
+    let mut found = Vec::new();
+    for path in candidates {
+        if let Ok(info) = probe(&path).await {
+            found.push(DiscoveredJava {
+                path,
+                version: info.version,
+                major: info.major,
+                arch: info.arch,
+            });
+        }
+    }
+    found.sort_by(|a, b| {
+        b.major
+            .cmp(&a.major)
+            .then_with(|| b.version.cmp(&a.version))
+    });
+    found
+}
+
+fn candidate_paths() -> Vec<PathBuf> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    let mut push = |p: PathBuf| {
+        if p.is_file() {
+            let key = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            if seen.insert(key) {
+                out.push(p);
+            }
+        }
+    };
+    let exe_name = if cfg!(windows) { "javaw.exe" } else { "java" };
+
+    if let Some(home) = std::env::var_os("JAVA_HOME") {
+        push(PathBuf::from(home).join("bin").join(exe_name));
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            push(dir.join(exe_name));
+        }
+    }
+    #[cfg(windows)]
+    {
+        let vendors = [
+            "Java",
+            "Eclipse Adoptium",
+            "AdoptOpenJDK",
+            "Microsoft",
+            "Zulu",
+            "BellSoft",
+            "Amazon Corretto",
+            "Semeru",
+            "SapMachine",
+        ];
+        for var in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+            let Some(root) = std::env::var_os(var) else {
+                continue;
+            };
+            let root = PathBuf::from(root);
+            for vendor in vendors {
+                let dir = root.join(vendor);
+                let Ok(entries) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
+                for e in entries.flatten() {
+                    let p = e.path();
+                    if p.is_dir() {
+                        push(p.join("bin").join("javaw.exe"));
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(entries) = std::fs::read_dir("/Library/Java/JavaVirtualMachines") {
+            for e in entries.flatten() {
+                push(e.path().join("Contents/Home/bin/java"));
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        for root in ["/usr/lib/jvm", "/usr/java"] {
+            if let Ok(entries) = std::fs::read_dir(root) {
+                for e in entries.flatten() {
+                    push(e.path().join("bin/java"));
+                }
+            }
+        }
+    }
+    out
 }
 
 fn parse_properties(text: &str) -> Option<JavaInfo> {

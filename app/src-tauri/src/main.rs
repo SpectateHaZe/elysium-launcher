@@ -8,8 +8,8 @@ mod jobs;
 mod presence;
 mod sessions;
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use elysium_core::Paths;
 use elysium_core::account::AccountStore;
@@ -52,6 +52,7 @@ fn init_state() -> Result<AppState, String> {
         jobs: crate::jobs::Jobs::default(),
         msa: Mutex::default(),
         presence: crate::presence::Presence::default(),
+        coop_hub: Arc::new(elysium_core::sync::CoopHub::new()),
         paths,
     })
 }
@@ -86,8 +87,21 @@ fn main() {
             std::fs::create_dir_all(&backgrounds)?;
             app.asset_protocol_scope()
                 .allow_directory(&backgrounds, false)?;
-            // Keep serving packs shared in an earlier session.
+            // Keep serving packs shared or co-op hosted in an earlier session.
             let state = app.state::<AppState>();
+            let mut coop_rx = state.coop_hub.subscribe();
+            let emit_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    match coop_rx.recv().await {
+                        Ok(event) => {
+                            let _ = emit_handle.emit("coop-changed", &event);
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
             if state
                 .instances
                 .list()
@@ -96,8 +110,9 @@ fn main() {
                 .any(elysium_core::sync::is_shared)
             {
                 let instances = state.instances.clone();
+                let hub = Arc::clone(&state.coop_hub);
                 tauri::async_runtime::spawn(async move {
-                    if let Err(e) = commands::ensure_sync_server(instances).await {
+                    if let Err(e) = commands::ensure_sync_server(instances, hub).await {
                         tracing::warn!("couldn't start pack sharing: {e}");
                     }
                 });
@@ -121,10 +136,17 @@ fn main() {
             commands::versions,
             commands::create_instance,
             commands::update_instance,
+            commands::set_instance_pinned,
+            commands::duplicate_instance,
+            commands::change_instance_version,
             commands::set_instance_icon,
             commands::import_background,
             commands::instance_overview,
+            commands::list_screenshots,
             commands::open_screenshot,
+            commands::delete_screenshot,
+            commands::use_screenshot_as_icon,
+            commands::upload_log,
             commands::startup_report,
             commands::snapshot_take,
             commands::snapshot_pending,
@@ -135,6 +157,7 @@ fn main() {
             commands::add_offline_account,
             commands::remove_account,
             commands::set_active_account,
+            commands::discover_javas,
             commands::probe_java,
             commands::open_folder,
             commands::sessions,
@@ -147,12 +170,25 @@ fn main() {
             commands::project,
             commands::project_versions,
             commands::install_content,
+            commands::install_local_content,
             commands::install_pack,
             commands::import_pack_file,
             commands::share_start,
             commands::share_stop,
             commands::sync_join,
             commands::sync_now,
+            commands::coop_host_status,
+            commands::coop_start,
+            commands::coop_regenerate,
+            commands::coop_stop,
+            commands::coop_join,
+            commands::coop_guest_status,
+            commands::coop_set_actor,
+            commands::coop_host_events,
+            commands::config_list,
+            commands::config_read,
+            commands::config_write,
+            commands::config_delete,
             commands::export_pack,
             commands::content_list,
             commands::content_set_enabled,

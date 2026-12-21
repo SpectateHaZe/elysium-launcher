@@ -27,12 +27,23 @@
     void app.saveSettings({ ...s, appearance: { ...a, ...patch } });
   }
 
-  // Native colour pickers fire `input` continuously; save at most every 120 ms.
-  let pending: ReturnType<typeof setTimeout> | null = null;
+  // Native colour pickers fire `input` continuously; debounce per key and clean up on unmount.
+  const pendingTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  $effect(() => () => {
+    for (const t of pendingTimers.values()) clearTimeout(t);
+    pendingTimers.clear();
+  });
   function setColor(key: "custom_accent" | "gradient_from" | "gradient_to", value: string, extra: Partial<Appearance> = {}) {
     if (!isHex(value)) return;
-    if (pending) clearTimeout(pending);
-    pending = setTimeout(() => setAppearance({ [key]: value.toLowerCase(), ...extra }), 120);
+    const prev = pendingTimers.get(key);
+    if (prev) clearTimeout(prev);
+    pendingTimers.set(
+      key,
+      setTimeout(() => {
+        pendingTimers.delete(key);
+        setAppearance({ [key]: value.toLowerCase(), ...extra });
+      }, 120),
+    );
   }
 
   // The custom theme opens its editor, which previews live and saves on Apply.
@@ -161,7 +172,7 @@
 </Row>
 
 <Row title="Reduce transparency" description="Uses solid backgrounds instead of frosted glass">
-  <input class="switch" type="checkbox" checked={a.reduce_transparency} onchange={(e) => setAppearance({ reduce_transparency: e.currentTarget.checked })} />
+  <input class="switch" type="checkbox" aria-label="Reduce transparency" checked={a.reduce_transparency} onchange={(e) => setAppearance({ reduce_transparency: e.currentTarget.checked })} />
 </Row>
 
 <style>

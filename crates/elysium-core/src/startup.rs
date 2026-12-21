@@ -6,6 +6,7 @@
 //! unattributed rather than guessed.
 
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
 use chrono::{DateTime, Utc};
 use regex::Regex;
@@ -13,6 +14,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::content::local::ModInfo;
 use crate::instance::Instance;
+
+static RE_PAREN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\[[^\]]*\] \[[^\]]*\] \(([^)]+)\)").expect("valid regex"));
+static RE_SAID: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:took|in) (\d+(?:\.\d+)?) ?(ms|milliseconds|s|seconds)\b")
+        .expect("valid regex")
+});
 
 /// One game log line, timed from when the game process started.
 #[derive(Debug, Clone)]
@@ -64,12 +72,8 @@ fn mod_of<'a>(m: &Mark, mods: &'a [ModInfo], paren: &Regex) -> Option<&'a ModInf
 pub fn analyze(marks: &[Mark], mods: &[ModInfo]) -> Option<StartupReport> {
     let end = marks.iter().position(|m| is_ready(&m.text))?;
     let marks = &marks[..=end];
-    // Fabric's plain format: "[12:00:00] [main/INFO] (sodium) message".
-    let paren = Regex::new(r"^\[[^\]]*\] \[[^\]]*\] \(([^)]+)\)").expect("valid regex");
-    let said = Regex::new(r"(?i)\b(?:took|in) (\d+(?:\.\d+)?) ?(ms|milliseconds|s|seconds)\b")
-        .expect("valid regex");
 
-    let owners: Vec<Option<&ModInfo>> = marks.iter().map(|m| mod_of(m, mods, &paren)).collect();
+    let owners: Vec<Option<&ModInfo>> = marks.iter().map(|m| mod_of(m, mods, &RE_PAREN)).collect();
     let mut gaps: HashMap<&str, u64> = HashMap::new();
     let mut stated: HashMap<&str, u64> = HashMap::new();
     for (i, m) in marks.iter().enumerate() {
@@ -77,9 +81,13 @@ pub fn analyze(marks: &[Mark], mods: &[ModInfo]) -> Option<StartupReport> {
         if i > 0 && owners[i - 1].is_some_and(|p| p.file == owner.file) {
             *gaps.entry(&owner.name).or_default() += m.ms.saturating_sub(marks[i - 1].ms);
         }
-        if let Some(c) = said.captures(&m.text) {
+        if let Some(c) = RE_SAID.captures(&m.text) {
             let n: f64 = c[1].parse().unwrap_or(0.0);
-            let ms = if c[2].starts_with('m') { n } else { n * 1000.0 };
+            let ms = if c[2].to_ascii_lowercase().starts_with('m') {
+                n
+            } else {
+                n * 1000.0
+            };
             *stated.entry(&owner.name).or_default() += ms as u64;
         }
     }

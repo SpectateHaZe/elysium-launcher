@@ -7,16 +7,28 @@
   let el = $state<HTMLDivElement>();
   let pos = $state({ x: 0, y: 0 });
 
+  function zoomFactor(): number {
+    const z = parseFloat(getComputedStyle(document.documentElement).zoom || "1");
+    return Number.isFinite(z) && z > 0 ? z : 1;
+  }
+
   // Keep the menu on screen, opening up or left when there's no room.
   $effect(() => {
     if (!menu) return;
-    pos = { x: menu.x, y: menu.y };
+    const z = zoomFactor();
+    const mx = menu.x / z;
+    const my = menu.y / z;
+    pos = { x: mx, y: my };
     void tick().then(() => {
       if (!el) return;
       const r = el.getBoundingClientRect();
+      const vw = innerWidth / z;
+      const vh = innerHeight / z;
+      const w = r.width / z;
+      const h = r.height / z;
       pos = {
-        x: menu.x + r.width > innerWidth - 8 ? Math.max(8, menu.x - r.width) : menu.x,
-        y: menu.y + r.height > innerHeight - 8 ? Math.max(8, menu.y - r.height) : menu.y,
+        x: mx + w > vw - 8 ? Math.max(8, mx - w) : mx,
+        y: my + h > vh - 8 ? Math.max(8, my - h) : my,
       };
       el.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus();
     });
@@ -79,8 +91,7 @@
     display: flex;
     flex-direction: column;
     transform-origin: top left;
-    animation: pop 280ms var(--spring);
-    transform-origin: top left;
+    animation: pop 220ms var(--spring);
     outline: none;
   }
   :root[data-reduce-transparency="true"] .menu { background: var(--card); }

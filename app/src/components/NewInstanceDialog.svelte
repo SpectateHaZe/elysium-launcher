@@ -1,10 +1,10 @@
 <script lang="ts">
   import { app } from "../lib/store.svelte";
-  import { api, errorText, LOADER_NAMES, type Loader, type LoaderVersion, type PackImport, type VersionType } from "../lib/api";
-  import { open as openDialog } from "@tauri-apps/plugin-dialog";
-  import { importPackFile } from "../lib/install.svelte";
+  import { api, errorText, LOADER_NAMES, type Loader, type LoaderVersion, type VersionType } from "../lib/api";
+  import { importPackFile, installedVersion } from "../lib/install.svelte";
   import { date } from "../lib/format";
   import { MATERIALS } from "../lib/theme";
+  import { trapFocus } from "../lib/focus";
   import MaterialPicker from "./MaterialPicker.svelte";
 
   const filters: { type: VersionType; label: string }[] = [
@@ -88,14 +88,25 @@
     try {
       const fallback = horizon ? "Horizon" : loader === "vanilla" ? `Minecraft ${mc}` : `${LOADER_NAMES[loader]} ${mc}`;
       await app.createInstance(name.trim() || fallback, mc, material, loader, horizon ? null : loaderVersion);
-      if (performance && (loader === "fabric" || loader === "quilt") && app.selectedId) {
-        const job = await api.installPerformanceMods(app.selectedId);
-        app.watchJob(job, (j) => {
-          void app.dismissJob(j.id);
-          if (j.state.kind === "done") app.toast(`Added ${(j.state.result as string[]).length} performance mods`);
-        });
-      }
+      const createdId = app.selectedId;
       app.dialog = null;
+      if (performance && loader !== "vanilla" && !horizon && createdId) {
+        void api.installPerformanceMods(createdId)
+          .then((job) => {
+            app.watchJob(job, (j) => {
+              void app.dismissJob(j.id);
+              if (j.state.kind === "done") {
+                const added = j.state.result as string[];
+                if (added.length > 0) {
+                  installedVersion.bump();
+                  app.overviewEpoch++;
+                  app.toast(`Added ${added.length} performance mod${added.length === 1 ? "" : "s"}`);
+                }
+              }
+            });
+          })
+          .catch((e) => app.toast(errorText(e)));
+      }
     } catch (err) {
       error = errorText(err);
     } finally {
@@ -104,10 +115,8 @@
   }
 </script>
 
-<svelte:window onkeydown={(e) => e.key === "Escape" && close()} />
-
 <div class="scrim" onclick={close} role="presentation"></div>
-<div class="dialog" role="dialog" aria-modal="true" aria-labelledby="new-title">
+<div class="dialog" role="dialog" aria-modal="true" aria-labelledby="new-title" use:trapFocus>
 <form class="form" onsubmit={create}>
   <h2 class="headline dialog-title" id="new-title">New instance</h2>
 
@@ -207,11 +216,15 @@
       {/if}
     </div>
   {/if}
-  {#if loader === "fabric" || loader === "quilt"}
+  {#if loader !== "vanilla" && !horizon}
     <label class="perf">
       <span>
         <span class="title-m">Add performance mods</span>
-        <span class="body-s muted">Sodium, Lithium, FerriteCore and friends: more FPS, less memory.</span>
+        <span class="body-s muted">
+          {loader === "fabric" || loader === "quilt"
+            ? "Sodium, Lithium, FerriteCore and friends: more FPS, less memory."
+            : "Sodium/Embeddium, FerriteCore, ModernFix and friends: more FPS, less memory."}
+        </span>
       </span>
       <input class="switch" type="checkbox" bind:checked={performance} />
     </label>
@@ -234,10 +247,10 @@
 </div>
 
 <style>
-  .scrim { position: fixed; inset: 0; background: rgb(0 0 0 / 0.32); z-index: 20; animation: fade 200ms linear; }
+  .scrim { position: fixed; inset: 0; background: rgb(0 0 0 / 0.32); z-index: 40; animation: fade 200ms linear; }
   .dialog {
     position: fixed;
-    z-index: 21;
+    z-index: 41;
     left: 50%;
     top: 50%;
     transform: translate(-50%, -50%);

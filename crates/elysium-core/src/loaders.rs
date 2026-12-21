@@ -355,10 +355,13 @@ async fn install_forge_like(
         "{}-{mc}-{lv}-installer.jar",
         loader.name().to_lowercase()
     ));
+    if options.verify == Verify::Hash {
+        let _ = std::fs::remove_file(&jar);
+    }
     http.download_all(
         vec![DownloadTask::new(installer_url(loader, mc, lv), &jar)],
         1,
-        Verify::Size,
+        options.verify,
         Arc::clone(&progress),
     )
     .await
@@ -423,7 +426,7 @@ async fn install_forge_like(
             let vanilla =
                 install::install_version(paths, http, mc, options, Arc::clone(&progress)).await?;
             progress.set_stage(format!("Running the {} installer", loader.name()), 0);
-            run_installer(paths, loader, &vanilla.java, &jar).await?;
+            run_installer(paths, loader, mc, &vanilla.java, &jar).await?;
             if !paths.version_json(&id).exists() {
                 return Err(Error::Invalid(format!(
                     "the {} installer finished but {id} wasn't created",
@@ -465,13 +468,20 @@ fn extract_maven_dir(
 
 /// Runs a Forge/NeoForge installer headless against the launcher's data folder, which
 /// uses the same `versions/` + `libraries/` layout as the official launcher.
-async fn run_installer(paths: &Paths, loader: ModLoader, java: &Path, jar: &Path) -> Result<()> {
+async fn run_installer(
+    paths: &Paths,
+    loader: ModLoader,
+    mc: &str,
+    java: &Path,
+    jar: &Path,
+) -> Result<()> {
     let profiles = paths.root().join("launcher_profiles.json");
     if !profiles.exists() {
         // The installers refuse to run without this file.
         fsutil::write_atomic(&profiles, br#"{"profiles":{}}"#)?;
     }
-    let flag = if loader == ModLoader::NeoForge {
+    // NeoForge 1.20.1 uses the legacy Forge installer CLI (`--installClient`).
+    let flag = if loader == ModLoader::NeoForge && mc != "1.20.1" {
         "--install-client"
     } else {
         "--installClient"
@@ -489,8 +499,19 @@ async fn run_installer(paths: &Paths, loader: ModLoader, java: &Path, jar: &Path
     if out.status.success() {
         return Ok(());
     }
-    let log = String::from_utf8_lossy(&out.stdout);
-    let tail: Vec<&str> = log.lines().rev().take(6).collect();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let source = if !stderr.trim().is_empty() {
+        stderr
+    } else {
+        stdout
+    };
+    let tail: Vec<&str> = source
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .rev()
+        .take(6)
+        .collect();
     Err(Error::Invalid(format!(
         "the {} installer failed ({}): {}",
         loader.name(),

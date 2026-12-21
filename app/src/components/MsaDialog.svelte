@@ -2,11 +2,13 @@
 <script lang="ts">
   import { app } from "../lib/store.svelte";
   import { api, errorText } from "../lib/api";
+  import { trapFocus } from "../lib/focus";
   import { listen } from "@tauri-apps/api/event";
 
   let code = $state<{ user_code: string; verification_uri: string } | null>(null);
   let error = $state<string | null>(null);
   let copied = $state(false);
+  let closed = false;
 
   // Plain page on purpose: prefilling the code (?otc=) sends Microsoft down a route only
   // its own apps may use, and sign-in fails with "first party application".
@@ -22,20 +24,27 @@
     code = null;
     copied = false;
     try {
-      code = await api.msaStart();
-      // Ready to paste on Microsoft's page.
+      const started = await api.msaStart();
+      if (closed) {
+        void api.msaCancel();
+        return;
+      }
+      code = started;
       await copy();
-      void api.openUrl(link).catch(() => {});
+      void api.openUrl(started.verification_uri).catch(() => {});
     } catch (e) {
-      error = errorText(e);
+      if (!closed) error = errorText(e);
     }
   }
 
   async function check() {
+    if (closed) return;
     const s = await api.msaStatus().catch(() => null);
+    if (closed) return;
     if (s?.kind === "done") {
       app.accounts = s.accounts;
-      app.toast(`Signed in as ${app.activeAccount?.username ?? "your account"}`);
+      app.toast(`Signed in as ${s.username ?? app.activeAccount?.username ?? "your account"}`);
+      closed = true;
       app.dialog = null;
     } else if (s?.kind === "failed") {
       error = s.message;
@@ -44,24 +53,24 @@
 
   $effect(() => {
     void start();
-    // The backend says when it's done; the timer is only a fallback.
     const off = listen("msa-finished", () => void check());
     const t = setInterval(() => void check(), 3000);
     return () => {
+      closed = true;
       clearInterval(t);
       void off.then((f) => f());
     };
   });
 
   function close() {
+    closed = true;
     void api.msaCancel();
     app.dialog = null;
   }
 </script>
 
-<svelte:window onkeydown={(e) => e.key === "Escape" && close()} />
 <div class="scrim" role="presentation" onclick={close}></div>
-<div class="dialog" role="dialog" aria-modal="true" aria-labelledby="msa-title">
+<div class="dialog" role="dialog" aria-modal="true" aria-labelledby="msa-title" use:trapFocus>
   <h2 class="title-l" id="msa-title">Sign in with Microsoft</h2>
   {#if error}
     <p class="body-m error" role="alert">{error}</p>
@@ -80,7 +89,7 @@
     {#if error}
       <button class="btn filled state" onclick={start}>Try again</button>
     {:else if code}
-      <button class="btn text state" onclick={() => api.openUrl(link)}>Open browser again</button>
+      <button class="btn text state" onclick={() => api.openUrl(link).catch((e) => app.toast(errorText(e)))}>Open browser again</button>
     {/if}
     <button class="btn tonal state" onclick={close}>Cancel</button>
   </div>

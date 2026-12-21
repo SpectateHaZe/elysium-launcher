@@ -2,8 +2,11 @@
   import { app } from "./lib/store.svelte";
   import { applyAppearance } from "./lib/theme";
   import { theme } from "./lib/dark.svelte";
-  import { api, iconSrc } from "./lib/api";
+  import { api, errorText, iconSrc } from "./lib/api";
+  import { ambientGlow } from "./lib/blur";
+  import { importPackFile, installedVersion } from "./lib/install.svelte";
   import { convertFileSrc } from "@tauri-apps/api/core";
+  import { getCurrentWebview } from "@tauri-apps/api/webview";
   import Rail from "./components/Rail.svelte";
   import Home from "./components/Home.svelte";
   import Logs from "./components/Logs.svelte";
@@ -13,6 +16,8 @@
   import InstanceSheet from "./components/InstanceSheet.svelte";
   import NewInstanceDialog from "./components/NewInstanceDialog.svelte";
   import ConfirmDialog from "./components/ConfirmDialog.svelte";
+  import DuplicateDialog from "./components/DuplicateDialog.svelte";
+  import CommandPalette from "./components/CommandPalette.svelte";
   import Snackbar from "./components/Snackbar.svelte";
   import Discover from "./components/Discover.svelte";
   import Content from "./components/Content.svelte";
@@ -22,6 +27,7 @@
   import UpdateBanner from "./components/UpdateBanner.svelte";
   import Onboarding from "./components/Onboarding.svelte";
   import ImportDialog from "./components/ImportDialog.svelte";
+  import CoopDialog from "./components/CoopDialog.svelte";
   import { updater } from "./lib/updater.svelte";
   import ContextMenu from "./components/ContextMenu.svelte";
   import ThemeEditor from "./components/ThemeEditor.svelte";
@@ -32,9 +38,9 @@
   function enter(_node: Element, { delay = 60 } = {}) {
     return {
       delay,
-      duration: 520,
+      duration: 420,
       easing: quintOut,
-      css: (t: number, u: number) => `opacity: ${t}; transform: translateY(${u * 14}px) scale(${0.99 + t * 0.01});`,
+      css: (t: number, u: number) => `opacity: ${t}; transform: translateY(${u * 12}px) scale(${0.992 + t * 0.008});`,
     };
   }
 
@@ -49,10 +55,7 @@
     return null;
   }
 
-  // Replaces the browser's menu everywhere. Components with their own menu handle the
-  // event first; here, text fields get editing commands and selected text gets Copy.
-  // Mouse back and forward buttons (and Alt+Left/Right) move through pages. The default
-  // would navigate the web view itself, so it's cancelled.
+  // Mouse back and forward buttons (and Alt+Left/Right) move through pages.
   function onmouseup(e: MouseEvent) {
     // Keybind buttons take side buttons as bindings.
     if ((e.button === 3 || e.button === 4) && !(e.target as Element | null)?.closest?.("[data-keep-mouse]")) {
@@ -63,6 +66,45 @@
   }
 
   function onkeydown(e: KeyboardEvent) {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      app.paletteOpen = !app.paletteOpen;
+      return;
+    }
+    if (e.key === "Escape" && !e.defaultPrevented) {
+      if (app.menu) {
+        e.preventDefault();
+        app.menu = null;
+        return;
+      }
+      if (app.paletteOpen) {
+        e.preventDefault();
+        app.paletteOpen = false;
+        return;
+      }
+      if (app.themePreview) {
+        e.preventDefault();
+        app.themePreview = null;
+        return;
+      }
+      if (app.dialog) {
+        e.preventDefault();
+        if (app.dialog === "msa") void api.msaCancel();
+        dontAsk = false;
+        app.dialog = null;
+        return;
+      }
+      if (app.manual) {
+        e.preventDefault();
+        app.manual = null;
+        return;
+      }
+      if (app.sheetOpen) {
+        e.preventDefault();
+        app.sheetOpen = false;
+        return;
+      }
+    }
     if (!e.altKey || (e.key !== "ArrowLeft" && e.key !== "ArrowRight")) return;
     e.preventDefault();
     if (e.key === "ArrowLeft") app.back();
@@ -75,17 +117,22 @@
     const field = editable(e.target);
     const items: MenuItem[] = [];
     if (field) {
-      const [start, end] = [field.selectionStart ?? 0, field.selectionEnd ?? 0];
-      const selected = field.value.slice(start, end);
+      const isNum = field instanceof HTMLInputElement && field.type === "number";
+      const [start, end] = isNum ? [0, field.value.length] : [field.selectionStart ?? 0, field.selectionEnd ?? 0];
+      const selected = isNum ? field.value : field.value.slice(start, end);
       const writable = !field.readOnly && !field.disabled;
       const put = (text: string) => {
         field.focus();
-        field.setRangeText(text, field.selectionStart ?? start, field.selectionEnd ?? end, "end");
+        if (isNum) {
+          field.value = text;
+        } else {
+          field.setRangeText(text, field.selectionStart ?? start, field.selectionEnd ?? end, "end");
+        }
         field.dispatchEvent(new Event("input", { bubbles: true }));
       };
       items.push(
-        { label: "Cut", icon: "content_cut", disabled: !selected || !writable || field.type === "password", run: () => void navigator.clipboard.writeText(selected).then(() => put("")) },
-        { label: "Copy", icon: "content_copy", disabled: !selected || field.type === "password", run: () => void navigator.clipboard.writeText(selected) },
+        { label: "Cut", icon: "content_cut", disabled: !selected || !writable || field.type === "password", run: () => void navigator.clipboard.writeText(selected).then(() => put("")).catch(() => {}) },
+        { label: "Copy", icon: "content_copy", disabled: !selected || field.type === "password", run: () => void navigator.clipboard.writeText(selected).catch(() => {}) },
         {
           label: "Paste",
           icon: "content_paste",
@@ -97,7 +144,7 @@
       );
     } else {
       const text = window.getSelection()?.toString() ?? "";
-      if (text) items.push({ label: "Copy", icon: "content_copy", run: () => void navigator.clipboard.writeText(text) });
+      if (text) items.push({ label: "Copy", icon: "content_copy", run: () => void navigator.clipboard.writeText(text).catch(() => {}) });
     }
     if (items.length) app.menu = { x: e.clientX, y: e.clientY, items };
   }
@@ -107,6 +154,57 @@
   setTimeout(() => void updater.check(), 4000);
 
   if (navigator.userAgent.includes("Mac")) document.documentElement.dataset.platform = "macos";
+
+  // Drag-and-drop: drop .mrpack/.zip to import modpacks, or drop .jar files into open Content view.
+  let draggingFiles = $state(false);
+  $effect(() => {
+    let unlisten: (() => void) | undefined;
+    void getCurrentWebview()
+      .onDragDropEvent(async (ev) => {
+        if (ev.payload.type === "enter" || ev.payload.type === "over") {
+          draggingFiles = true;
+        } else if (ev.payload.type === "leave") {
+          draggingFiles = false;
+        } else if (ev.payload.type === "drop") {
+          draggingFiles = false;
+          const paths = ev.payload.paths;
+          if (!paths.length) return;
+          const mrpack = paths.find((p) => p.toLowerCase().endsWith(".mrpack"));
+          if (mrpack) {
+            void importPackFile(mrpack).catch((e) => app.toast(errorText(e)));
+            return;
+          }
+          const jars = paths.filter((p) => p.toLowerCase().endsWith(".jar"));
+          if (jars.length) {
+            const targetId = app.route.name === "content" ? app.route.id : app.selected?.loader !== "horizon" ? app.selected?.id : null;
+            if (!targetId) {
+              app.toast("Select an instance before dropping mod files");
+              return;
+            }
+            try {
+              const added = await api.installLocalContent(targetId, "mod", jars);
+              installedVersion.bump();
+              app.overviewEpoch++;
+              app.toast(`Added ${added.length} mod${added.length === 1 ? "" : "s"}`);
+            } catch (e) {
+              app.toast(errorText(e));
+            }
+            return;
+          }
+          const zip = paths.find((p) => p.toLowerCase().endsWith(".zip"));
+          if (zip) {
+            void importPackFile(zip).catch((e) => app.toast(errorText(e)));
+          }
+        }
+      })
+      .then((fn) => (unlisten = fn))
+      .catch(() => {});
+    return () => unlisten?.();
+  });
+
+  $effect(() => {
+    document.documentElement.dataset.themePreview = String(!!app.themePreview);
+  });
 
   $effect(() => {
     if (!app.settings) return;
@@ -138,12 +236,41 @@
   // The custom theme's own background picture, if it has one.
   const look = $derived(app.themePreview?.appearance ?? app.settings?.appearance);
   const wallpaper = $derived(look?.palette === "custom" && look.background_image ? convertFileSrc(look.background_image) : null);
-  // Otherwise the selected pack's own picture, blurred into a glow behind everything.
-  const ambient = $derived(!wallpaper && app.selected && !look?.reduce_transparency ? iconSrc(app.selected) : null);
+  // Otherwise the selected pack's own picture, pre-blurred once on a tiny 48×48 canvas (no GPU blur pass).
+  const ambientSrc = $derived(!wallpaper && app.selected && !look?.reduce_transparency ? iconSrc(app.selected) : null);
+  let ambient = $state<string | null>(null);
+  $effect(() => {
+    const src = ambientSrc;
+    if (!src) {
+      ambient = null;
+      return;
+    }
+    let live = true;
+    void ambientGlow(src).then((url) => {
+      if (live) ambient = url;
+    });
+    return () => {
+      live = false;
+    };
+  });
 
   let dontAsk = $state(false);
   const deleting = $derived(
-    app.dialog && typeof app.dialog === "object" ? app.instances.find((i) => i.id === (app.dialog as { delete: string }).delete) : undefined,
+    app.dialog && typeof app.dialog === "object" && "delete" in app.dialog
+      ? app.instances.find((i) => i.id === (app.dialog as { delete: string }).delete)
+      : undefined,
+  );
+  const duplicating = $derived(
+    app.dialog && typeof app.dialog === "object" && "duplicate" in app.dialog
+      ? app.instances.find((i) => i.id === (app.dialog as { duplicate: string }).duplicate)
+      : undefined,
+  );
+  const coopInst = $derived(
+    app.dialog === "coop"
+      ? app.selected
+      : app.dialog && typeof app.dialog === "object" && "coop" in app.dialog
+        ? (app.instances.find((i) => i.id === (app.dialog as { coop: string }).coop) ?? null)
+        : undefined,
   );
 </script>
 
@@ -157,19 +284,19 @@
 {:else if app.ready}
   {#if wallpaper}
     <div class="wallpaper" aria-hidden="true" transition:fade={{ duration: 400 }}>
-      <img src={wallpaper} alt="" style:filter="blur({look?.background_blur ?? 0}px)" />
+      <img src={wallpaper} alt="" style:filter="blur({look?.background_blur ?? 0}px)" onerror={(e) => ((e.currentTarget as HTMLElement).hidden = true)} />
     </div>
   {/if}
   <div class="ambient" aria-hidden="true">
     {#key ambient}
-      {#if ambient}<img src={ambient} alt="" transition:fade={{ duration: 700 }} />{/if}
+      {#if ambient}<img src={ambient} alt="" transition:fade={{ duration: 500 }} onerror={(e) => ((e.currentTarget as HTMLElement).hidden = true)} />{/if}
     {/key}
   </div>
   <div class="shell">
     <Rail />
     <main>
       {#key routeKey}
-      <div class="page" in:enter out:fade={{ duration: 160 }}>
+      <div class="page" in:enter out:fade={{ duration: 150 }}>
       {#if app.route.name === "home"}
         <Home />
       {:else if app.route.name === "logs"}
@@ -190,6 +317,16 @@
     </main>
   </div>
 
+  {#if draggingFiles}
+    <div class="drop-overlay" aria-hidden="true">
+      <div class="drop-card">
+        <span class="icon">upload_file</span>
+        <p class="title-l">Drop to install</p>
+        <p class="body-m muted">Modpacks (.mrpack, .zip) import as new instances; .jar files add to the active instance.</p>
+      </div>
+    </div>
+  {/if}
+
   {#if app.sheetOpen && app.selected}
     <InstanceSheet inst={app.selected} />
   {/if}
@@ -200,6 +337,8 @@
     <NewInstanceDialog />
   {:else if app.dialog === "import"}
     <ImportDialog />
+  {:else if coopInst !== undefined}
+    <CoopDialog inst={coopInst} />
   {:else if app.dialog === "msa"}
     <MsaDialog />
   {:else if app.dialog === "quit"}
@@ -210,6 +349,8 @@
       onconfirm={() => api.quit()}
       oncancel={() => (app.dialog = null)}
     />
+  {:else if duplicating}
+    <DuplicateDialog inst={duplicating} onclose={() => (app.dialog = null)} />
   {:else if deleting}
     <ConfirmDialog
       title="Delete {deleting.name}?"
@@ -223,18 +364,23 @@
       checkbox="Don't ask again"
       bind:checked={dontAsk}
       onconfirm={() => {
-        // `deleting` comes from the dialog state, so read the id before closing it.
         const id = deleting.id;
         app.dialog = null;
         if (dontAsk && app.settings) void app.saveSettings({ ...app.settings, confirm_delete: false });
         dontAsk = false;
         void app.deleteInstance(id);
       }}
-      oncancel={() => (app.dialog = null)}
+      oncancel={() => {
+        dontAsk = false;
+        app.dialog = null;
+      }}
     />
   {/if}
   {#if app.manual}
     <ManualDownloads />
+  {/if}
+  {#if app.paletteOpen}
+    <CommandPalette />
   {/if}
   <JobsTray />
   <UpdateBanner />
@@ -256,18 +402,38 @@
   .ambient { position: fixed; inset: 0; overflow: hidden; pointer-events: none; }
   .ambient img {
     position: absolute;
-    inset: -15%;
-    width: 130%;
-    height: 130%;
+    inset: -10%;
+    width: 120%;
+    height: 120%;
     object-fit: cover;
-    filter: blur(96px) saturate(1.5);
-    will-change: transform;
-    opacity: 0.34;
-    /* Kept still on purpose: animating a window-sized blur redraws every frame and
-       keeps the GPU busy (about 10%) while the launcher just sits there. */
+    opacity: 0.3;
+    /* Pre-blurred on a 48×48 canvas so the GPU never runs a 96px fullscreen blur. */
   }
-  :global([data-theme="light"]) .ambient img { opacity: 0.24; }
+  :global([data-theme="light"]) .ambient img { opacity: 0.22; }
   main { position: relative; flex: 1; min-width: 0; height: 100%; }
   .page { position: absolute; inset: 0; }
   .fatal { padding: 64px; max-width: 640px; }
+  .drop-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 80;
+    background: rgb(0 0 0 / 0.48);
+    display: grid;
+    place-items: center;
+    pointer-events: none;
+  }
+  .drop-card {
+    padding: 32px 40px;
+    border-radius: 28px;
+    background: var(--card);
+    border: 2px dashed var(--accent);
+    box-shadow: var(--shadow-float);
+    text-align: center;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+    max-width: 420px;
+  }
+  .drop-card .icon { font-size: 40px; color: var(--accent); }
 </style>

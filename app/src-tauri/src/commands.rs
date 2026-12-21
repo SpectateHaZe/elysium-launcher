@@ -45,9 +45,10 @@ fn refresh_key(uuid: Uuid) -> String {
 
 #[derive(Default)]
 pub struct MsaLogin {
+    pub attempt: u64,
     pub code: Option<DeviceCode>,
     pub cancel: Arc<AtomicBool>,
-    pub result: Option<Result<(), String>>,
+    pub result: Option<Result<Option<String>, String>>,
 }
 
 pub struct AppState {
@@ -62,9 +63,16 @@ pub struct AppState {
     pub jobs: Jobs,
     pub msa: Mutex<MsaLogin>,
     pub presence: crate::presence::Presence,
+    pub coop_hub: Arc<elysium_core::sync::CoopHub>,
 }
 
 impl AppState {
+    fn curseforge_custom_key(&self) -> bool {
+        self.secrets
+            .get(CURSEFORGE_KEY)
+            .is_some_and(|k| !k.trim().is_empty())
+    }
+
     fn curseforge_key(&self) -> String {
         self.secrets
             .get(CURSEFORGE_KEY)
@@ -162,14 +170,22 @@ pub struct InstanceView {
     pub icon: Option<PathBuf>,
     /// Changes whenever the picture does, so the UI can bust its cache.
     pub icon_version: u64,
-    /// Friends can join this instance with a share code.
+    /// Friends can join this instance with a read-only share code.
     pub shared: bool,
+    /// This instance is actively hosting a Co-op building session.
+    pub coop_host: bool,
+    /// This instance joined a friend's Co-op building session.
+    pub coop_guest: bool,
+    /// Pinned/favorite instances stay at the top of the library.
+    pub pinned: bool,
 }
 
 impl From<Instance> for InstanceView {
     fn from(i: Instance) -> Self {
         let icon = i.icon_path();
-        let shared = elysium_core::sync::is_shared(&i);
+        let shared = elysium_core::sync::is_read_only_shared(&i);
+        let coop_host = elysium_core::sync::is_coop_host(&i);
+        let coop_guest = elysium_core::sync::is_coop_guest(&i);
         let linked_launcher = elysium_core::instance::linked_home(&i.config).map(|h| h.launcher);
         let icon_version = icon
             .as_ref()
@@ -193,6 +209,9 @@ impl From<Instance> for InstanceView {
             linked_dir: i.config.linked_dir,
             linked_launcher,
             shared,
+            coop_host,
+            coop_guest,
+            pinned: i.config.pinned,
         }
     }
 }
@@ -202,6 +221,7 @@ pub struct Bootstrap {
     pub settings: Settings,
     pub curseforge_configured: bool,
     pub curseforge_builtin: bool,
+    pub curseforge_custom_key: bool,
     pub horizon_supported: bool,
     pub accounts: AccountStore,
     pub instances: Vec<InstanceView>,
@@ -215,6 +235,7 @@ pub fn bootstrap(app: AppHandle, state: State<'_, AppState>) -> CmdResult<Bootst
         settings: lock(&state.settings).clone(),
         curseforge_configured: !state.curseforge_key().is_empty(),
         curseforge_builtin: BUILTIN_CURSEFORGE_KEY.is_some_and(|k| !k.is_empty()),
+        curseforge_custom_key: state.curseforge_custom_key(),
         horizon_supported: horizon::platform_archive().is_some(),
         accounts: lock(&state.accounts).clone(),
         instances: list(&state)?,
@@ -302,7 +323,7 @@ pub fn save_game_options(
 }
 
 /// An instance's current options, to start the global ones from.
-#[tauri::command(async)]
+#[tauri::command]
 pub fn game_options_from(
     state: State<'_, AppState>,
     id: String,
@@ -334,11 +355,98 @@ pub fn update_instance(
 }
 
 #[tauri::command]
+pub fn set_instance_pinned(
+    state: State<'_, AppState>,
+    id: String,
+    pinned: bool,
+) -> CmdResult<InstanceView> {
+    state
+        .instances
+        .update(&id, |c| c.pinned = pinned)
+        .map(Into::into)
+        .map_err(err)
+}
+
+#[tauri::command]
+pub async fn duplicate_instance(
+    state: State<'_, AppState>,
+    id: String,
+    name: String,
+    include_worlds: bool,
+) -> CmdResult<InstanceView> {
+    if state_is_running(&state, &id) {
+        return Err("Stop the game before duplicating this instance".into());
+    }
+    let name = name.trim().to_owned();
+    if name.is_empty() {
+        return Err("Give the new instance a name".into());
+    }
+    let instances = state.instances.clone();
+    tokio::task::spawn_blocking(move || instances.duplicate(&id, &name, include_worlds))
+        .await
+        .map_err(err)?
+        .map(Into::into)
+        .map_err(err)
+}
+
+#[tauri::command]
+pub fn change_instance_version(
+    state: State<'_, AppState>,
+    id: String,
+    game_version: String,
+    loader: ModLoader,
+    loader_version: Option<String>,
+) -> CmdResult<InstanceView> {
+    if state_is_running(&state, &id) {
+        return Err("Stop the game before changing its version".into());
+    }
+    let gv = game_version.trim().to_owned();
+    if gv.is_empty() {
+        return Err("Choose a Minecraft version".into());
+    }
+    if loader != ModLoader::Vanilla && loader != ModLoader::Horizon && loader_version.is_none() {
+        return Err(format!("Pick a {} version", loader.name()));
+    }
+    state
+        .instances
+        .update(&id, |c| {
+            c.game_version = gv;
+            c.loader = loader;
+            c.loader_version = if matches!(loader, ModLoader::Vanilla | ModLoader::Horizon) {
+                None
+            } else {
+                loader_version
+            };
+            c.profile_id = None;
+        })
+        .map(Into::into)
+        .map_err(err)
+}
+
+fn check_image_magic(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("png")
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("jpg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("gif")
+    } else if bytes.len() > 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("webp")
+    } else {
+        None
+    }
+}
+
+#[tauri::command]
 pub fn set_instance_icon(
     state: State<'_, AppState>,
     id: String,
     path: PathBuf,
 ) -> CmdResult<InstanceView> {
+    let meta = std::fs::metadata(&path).map_err(|e| format!("Couldn't read that image: {e}"))?;
+    if meta.len() > 8 * 1024 * 1024 {
+        return Err("That image is larger than 8 MB".into());
+    }
     let bytes = std::fs::read(&path).map_err(|e| format!("Couldn't read that image: {e}"))?;
     state.instances.set_icon(&id, &bytes).map_err(err)?;
     state
@@ -355,15 +463,15 @@ pub fn backgrounds_dir(paths: &elysium_core::paths::Paths) -> PathBuf {
 /// Copies a picture into the data folder for the custom theme's background and returns
 /// the copy's path. Older copies go, except the one the saved settings still use (the
 /// theme editor may be closed without applying).
-#[tauri::command(async)]
+#[tauri::command]
 pub fn import_background(state: State<'_, AppState>, path: PathBuf) -> CmdResult<String> {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-        .filter(|e| ["png", "jpg", "jpeg", "gif", "webp"].contains(&e.as_str()))
-        .ok_or("Choose a PNG, JPEG, GIF or WebP picture.")?;
+    const MAX_BG_BYTES: u64 = 25 * 1024 * 1024;
+    let meta = std::fs::metadata(&path).map_err(|e| format!("Couldn't read that picture: {e}"))?;
+    if meta.len() > MAX_BG_BYTES {
+        return Err("That picture is larger than 25 MB.".into());
+    }
     let bytes = std::fs::read(&path).map_err(|e| format!("Couldn't read that picture: {e}"))?;
+    let ext = check_image_magic(&bytes).ok_or("Choose a PNG, JPEG, GIF or WebP picture.")?;
     let dir = backgrounds_dir(&state.paths);
     std::fs::create_dir_all(&dir).map_err(err)?;
     let keep = PathBuf::from(&lock(&state.settings).appearance.background_image);
@@ -407,14 +515,18 @@ async fn adopt_icon(http: &Http, instances: &InstanceManager, id: &str, src: &st
     }
 }
 
-#[tauri::command(async)]
-pub fn delete_instance(state: State<'_, AppState>, id: String) -> CmdResult<()> {
-    let mut sessions = lock(&state.sessions);
-    if sessions.get(&id).is_some_and(|s| s.phase().is_active()) {
+#[tauri::command]
+pub async fn delete_instance(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    if state_is_running(&state, &id) {
         return Err("Stop the game before deleting this instance".into());
     }
-    state.instances.delete(&id).map_err(err)?;
-    sessions.remove(&id);
+    let instances = state.instances.clone();
+    let del_id = id.clone();
+    tokio::task::spawn_blocking(move || instances.delete(&del_id))
+        .await
+        .map_err(err)?
+        .map_err(err)?;
+    lock(&state.sessions).remove(&id);
     Ok(())
 }
 
@@ -422,6 +534,9 @@ pub fn delete_instance(state: State<'_, AppState>, id: String) -> CmdResult<()> 
 pub fn save_settings(state: State<'_, AppState>, mut settings: Settings) -> CmdResult<Settings> {
     settings.appearance.sanitize();
     settings.save(&state.paths).map_err(err)?;
+    if !settings.discord_presence {
+        state.presence.browsing(None);
+    }
     *lock(&state.settings) = settings.clone();
     Ok(settings)
 }
@@ -464,6 +579,11 @@ pub struct JavaProbe {
     pub version: String,
     pub major: u32,
     pub arch: String,
+}
+
+#[tauri::command]
+pub async fn discover_javas() -> Vec<java::DiscoveredJava> {
+    java::discover().await
 }
 
 #[tauri::command]
@@ -526,7 +646,7 @@ pub async fn instance_overview(
         .map_err(err)
 }
 
-#[tauri::command(async)]
+#[tauri::command]
 pub fn startup_report(
     state: State<'_, AppState>,
     id: String,
@@ -535,7 +655,7 @@ pub fn startup_report(
     Ok(elysium_core::startup::history(&inst).pop())
 }
 
-#[tauri::command(async)]
+#[tauri::command]
 pub fn snapshot_take(
     state: State<'_, AppState>,
     id: String,
@@ -545,7 +665,7 @@ pub fn snapshot_take(
     elysium_core::snapshot::take(&inst, &label).map_err(err)
 }
 
-#[tauri::command(async)]
+#[tauri::command]
 pub fn snapshot_pending(
     state: State<'_, AppState>,
     id: String,
@@ -554,7 +674,7 @@ pub fn snapshot_pending(
     Ok(elysium_core::snapshot::pending(&inst))
 }
 
-#[tauri::command(async)]
+#[tauri::command]
 pub fn snapshot_restore(state: State<'_, AppState>, id: String, snapshot: String) -> CmdResult<()> {
     if lock(&state.sessions)
         .get(&id)
@@ -566,22 +686,126 @@ pub fn snapshot_restore(state: State<'_, AppState>, id: String, snapshot: String
     elysium_core::snapshot::restore(&inst, &snapshot).map_err(err)
 }
 
-#[tauri::command]
-pub fn open_screenshot(state: State<'_, AppState>, id: String, name: String) -> CmdResult<()> {
-    if name.is_empty() || name.contains(['/', '\\']) || name.starts_with('.') {
+fn screenshot_path(state: &AppState, id: &str, name: &str) -> CmdResult<PathBuf> {
+    if name.is_empty() || name.contains(['/', '\\', ':', '\0']) || name.starts_with('.') {
+        return Err("Not a screenshot".into());
+    }
+    let p = std::path::Path::new(name);
+    let ok_ext = p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        matches!(
+            e.to_ascii_lowercase().as_str(),
+            "png" | "jpg" | "jpeg" | "webp"
+        )
+    });
+    if !ok_ext || p.components().count() != 1 {
         return Err("Not a screenshot".into());
     }
     let path = state
         .instances
-        .get(&id)
+        .get(id)
         .map_err(err)?
         .game_dir()
         .join("screenshots")
-        .join(&name);
+        .join(name);
     if !path.is_file() {
         return Err("That screenshot is gone".into());
     }
+    Ok(path)
+}
+
+#[tauri::command]
+pub async fn list_screenshots(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> CmdResult<Vec<elysium_core::overview::Screenshot>> {
+    let inst = state.instances.get(&id).map_err(err)?;
+    let shots = inst.game_dir().join("screenshots");
+    if shots.is_dir() {
+        app.asset_protocol_scope()
+            .allow_directory(&shots, false)
+            .map_err(err)?;
+    }
+    tokio::task::spawn_blocking(move || elysium_core::overview::all_screenshots(&inst))
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+pub fn open_screenshot(state: State<'_, AppState>, id: String, name: String) -> CmdResult<()> {
+    let path = screenshot_path(&state, &id, &name)?;
     open::that_detached(&path).map_err(|e| format!("Couldn't open {name}: {e}"))
+}
+
+#[tauri::command]
+pub fn delete_screenshot(state: State<'_, AppState>, id: String, name: String) -> CmdResult<()> {
+    let path = screenshot_path(&state, &id, &name)?;
+    std::fs::remove_file(&path).map_err(|e| format!("Couldn't delete {name}: {e}"))
+}
+
+#[tauri::command]
+pub fn use_screenshot_as_icon(
+    state: State<'_, AppState>,
+    id: String,
+    name: String,
+) -> CmdResult<InstanceView> {
+    let path = screenshot_path(&state, &id, &name)?;
+    let meta = std::fs::metadata(&path).map_err(err)?;
+    if meta.len() > 8 * 1024 * 1024 {
+        return Err("That screenshot is larger than 8 MB".into());
+    }
+    let bytes = std::fs::read(&path).map_err(err)?;
+    state.instances.set_icon(&id, &bytes).map_err(err)?;
+    state
+        .instances
+        .update(&id, |c| c.icon_url = None)
+        .map(Into::into)
+        .map_err(err)
+}
+
+/// Uploads the session's log to mclo.gs (with sensitive tokens redacted) and returns the URL.
+#[tauri::command]
+pub async fn upload_log(state: State<'_, AppState>, id: String) -> CmdResult<String> {
+    let lines = lock(&state.sessions)
+        .get(&id)
+        .map(|s| lock(&s.logs).tail(20_000))
+        .unwrap_or_default();
+    if lines.is_empty() {
+        return Err("There's no log to share yet".into());
+    }
+    let mut content = lines.join("\n");
+    // Redact any home directory path or accidental bearer/session token strings.
+    if let Some(home) = dirs::home_dir() {
+        let h = home.to_string_lossy();
+        if !h.is_empty() {
+            content = content.replace(h.as_ref(), "<HOME>");
+        }
+    }
+    let resp = state
+        .http
+        .client()
+        .post("https://api.mclo.gs/1/log")
+        .form(&[("content", content)])
+        .send()
+        .await
+        .map_err(|e| format!("Couldn't reach mclo.gs: {e}"))?;
+    let v: serde_json::Value = resp
+        .error_for_status()
+        .map_err(|e| format!("mclo.gs refused the upload: {e}"))?
+        .json()
+        .await
+        .map_err(|e| format!("Bad answer from mclo.gs: {e}"))?;
+    if v.get("success").and_then(|s| s.as_bool()) != Some(true) {
+        let msg = v
+            .get("error")
+            .and_then(|e| e.as_str())
+            .unwrap_or("upload failed");
+        return Err(format!("Couldn't upload log: {msg}"));
+    }
+    v.get("url")
+        .and_then(|u| u.as_str())
+        .map(str::to_owned)
+        .ok_or_else(|| "mclo.gs didn't return a link".into())
 }
 
 #[tauri::command]
@@ -627,6 +851,7 @@ pub async fn launch(
     state: State<'_, AppState>,
     id: String,
     repair: bool,
+    quick_play_world: Option<String>,
 ) -> CmdResult<()> {
     let instance = state.instances.get(&id).map_err(err)?;
     let settings = lock(&state.settings).clone();
@@ -858,11 +1083,12 @@ pub async fn launch(
                         effective.max_memory_mb
                     ),
                 ));
-                Ok(launch::build_command(
+                Ok(launch::build_command_with_quick_play(
                     &prepared,
                     &instance,
                     &launch_session,
                     &effective,
+                    quick_play_world.as_deref(),
                 ))
             }
         }
@@ -916,26 +1142,53 @@ pub async fn launch(
         {
             let _ = w.minimize();
         }
-        // Time each game line until the main menu, for the startup profiler.
+        // Time each game line until the main menu, for the startup profiler. Once the
+        // menu is reached we analyse and drop the buffer right away instead of keeping
+        // up to 100k structs in RAM for the whole play session.
         let marks: Arc<Mutex<Option<Vec<elysium_core::startup::Mark>>>> =
             Arc::new(Mutex::new(Some(Vec::new())));
         let ready = Arc::new(AtomicBool::new(false));
         let on_log: Arc<dyn Fn(LogLine) + Send + Sync> = {
-            let (push, marks, ready) = (push.clone(), Arc::clone(&marks), Arc::clone(&ready));
+            let (push, marks, ready, inst_for_ready) = (
+                push.clone(),
+                Arc::clone(&marks),
+                Arc::clone(&ready),
+                instance.clone(),
+            );
             let t0 = std::time::Instant::now();
             Arc::new(move |line: LogLine| {
                 if !ready.load(Ordering::Relaxed)
                     && line.source == elysium_core::logs::LogSource::Game
-                    && let Some(list) = lock(&marks).as_mut()
                 {
-                    if elysium_core::startup::is_ready(&line.text) {
-                        ready.store(true, Ordering::Relaxed);
-                    }
-                    if list.len() < 100_000 {
-                        list.push(elysium_core::startup::Mark {
-                            ms: t0.elapsed().as_millis() as u64,
-                            logger: line.logger.clone(),
-                            text: line.text.clone(),
+                    let reached = elysium_core::startup::is_ready(&line.text);
+                    let taken = {
+                        let mut guard = lock(&marks);
+                        if let Some(list) = guard.as_mut()
+                            && list.len() < 100_000
+                        {
+                            list.push(elysium_core::startup::Mark {
+                                ms: t0.elapsed().as_millis() as u64,
+                                logger: line.logger.clone(),
+                                text: line.text.clone(),
+                            });
+                        }
+                        if reached { guard.take() } else { None }
+                    };
+                    if reached
+                        && !ready.swap(true, Ordering::Relaxed)
+                        && let Some(list) = taken
+                    {
+                        let inst = inst_for_ready.clone();
+                        tokio::task::spawn_blocking(move || {
+                            if let Err(e) = elysium_core::snapshot::verify(&inst) {
+                                tracing::warn!("couldn't update snapshots: {e}");
+                            }
+                            let mods = elysium_core::content::local::scan_mods(&inst);
+                            if let Some(r) = elysium_core::startup::analyze(&list, &mods)
+                                && let Err(e) = elysium_core::startup::record(&inst, r)
+                            {
+                                tracing::warn!("couldn't save startup times: {e}");
+                            }
                         });
                     }
                 }
@@ -943,25 +1196,8 @@ pub async fn launch(
             })
         };
         let outcome = launch::run(&command, on_log, kill_rx).await;
-        let timed = lock(&marks).take();
-        if ready.load(Ordering::Relaxed)
-            && let Some(list) = timed
-        {
-            let inst = instance.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                // It reached the menu: whatever changed since the last snapshot works.
-                if let Err(e) = elysium_core::snapshot::verify(&inst) {
-                    tracing::warn!("couldn't update snapshots: {e}");
-                }
-                let mods = elysium_core::content::local::scan_mods(&inst);
-                if let Some(r) = elysium_core::startup::analyze(&list, &mods)
-                    && let Err(e) = elysium_core::startup::record(&inst, r)
-                {
-                    tracing::warn!("couldn't save startup times: {e}");
-                }
-            })
-            .await;
-        }
+        // Free marks if the game exited before reaching the menu.
+        let _ = lock(&marks).take();
         if settings.hide_on_launch
             && let Some(w) = &window
         {
@@ -1112,28 +1348,116 @@ pub struct InstallRequest {
     pub kind: ContentKind,
     pub world: Option<String>,
     pub title: String,
+    #[serde(default)]
+    pub replace_file: Option<String>,
 }
 
 #[tauri::command]
 pub fn install_content(state: State<'_, AppState>, request: InstallRequest) -> CmdResult<u64> {
     let inst = state.instances.get(&request.instance_id).map_err(err)?;
     let content = state.content();
+    let http = state.http.clone();
+    let hub = Arc::clone(&state.coop_hub);
     let (id, progress, job) = state.jobs.start(format!("Installing {}", request.title));
     tauri::async_runtime::spawn(async move {
         let r = content
-            .install(
+            .install_with_replace(
                 &inst,
                 request.source,
                 &request.project_id,
                 request.version_id.as_deref(),
                 request.kind,
                 request.world.as_deref(),
-                progress,
+                request.replace_file.as_deref(),
+                Arc::clone(&progress),
             )
             .await;
+        let r = match r {
+            Ok(report) => {
+                if elysium_core::sync::is_coop_guest(&inst) {
+                    progress.set_stage("Pushing to co-op host", 0);
+                    let mut push_err = None;
+                    for entry in &report.installed {
+                        if let Err(e) = elysium_core::sync::coop_push_file(
+                            &http,
+                            &inst,
+                            &entry.file,
+                            Some(entry),
+                        )
+                        .await
+                        {
+                            push_err = Some(e);
+                            break;
+                        }
+                    }
+                    if push_err.is_none()
+                        && let Some(old_rel) = request.replace_file.as_deref()
+                        && !report.installed.iter().any(|e| e.file == old_rel)
+                    {
+                        let _ = elysium_core::sync::coop_delete_file(&http, &inst, old_rel).await;
+                    }
+                    match push_err {
+                        Some(e) => Err(e),
+                        None => Ok(report),
+                    }
+                } else {
+                    if elysium_core::sync::is_coop_host(&inst) {
+                        for entry in &report.installed {
+                            hub.record(
+                                &inst.id,
+                                "Host",
+                                elysium_core::sync::CoopAction::Added,
+                                &entry.file,
+                                Some(entry.title.clone()),
+                            );
+                        }
+                    }
+                    Ok(report)
+                }
+            }
+            Err(e) => Err(e),
+        };
         jobs::finish(&job, r);
     });
     Ok(id)
+}
+
+#[tauri::command]
+pub async fn install_local_content(
+    state: State<'_, AppState>,
+    id: String,
+    kind: ContentKind,
+    paths: Vec<PathBuf>,
+) -> CmdResult<Vec<String>> {
+    let inst = state.instances.get(&id).map_err(err)?;
+    let inst_copy = inst.clone();
+    let added = tokio::task::spawn_blocking(move || {
+        let mut added = Vec::new();
+        for p in paths {
+            added.push(content_install::install_local_file(&inst_copy, kind, &p).map_err(err)?);
+        }
+        Ok::<Vec<String>, String>(added)
+    })
+    .await
+    .map_err(err)??;
+    if elysium_core::sync::is_coop_guest(&inst) {
+        for rel in &added {
+            elysium_core::sync::coop_push_file(&state.http, &inst, rel, None)
+                .await
+                .map_err(err)?;
+        }
+    } else if elysium_core::sync::is_coop_host(&inst) {
+        for rel in &added {
+            state.coop_hub.record(
+                &inst.id,
+                "Host",
+                elysium_core::sync::CoopAction::Added,
+                rel,
+                None,
+            );
+        }
+    }
+    Ok(added)
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -1172,7 +1496,12 @@ pub fn install_pack(state: State<'_, AppState>, request: PackRequest) -> CmdResu
                             request.title
                         ))
                     })?;
-                    let dest = cache.join(&file.file_name);
+                    let safe_name = PathBuf::from(&file.file_name)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .filter(|n| !n.is_empty() && n != "." && n != "..")
+                        .ok_or_else(|| elysium_core::Error::Invalid("unsafe pack file name".into()))?;
+                    let dest = cache.join(safe_name);
                     http.download_all(vec![elysium_core::http::DownloadTask::new(url, &dest).sha1(file.sha1().map(str::to_owned))], 1, Verify::Hash, Arc::clone(&progress)).await?;
                     let origin = PackOrigin { source: "curseforge".into(), project_id: Some(request.project_id.clone()), version_id: Some(request.version_id.clone()), name: request.title.clone() };
                     let r = content.import_curseforge_pack(&instances, &dest, Some(origin), concurrency, progress).await;
@@ -1230,13 +1559,16 @@ pub fn import_pack_file(state: State<'_, AppState>, path: PathBuf) -> CmdResult<
 
 static SERVING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Starts the pack sync server once, the first time anything is shared.
-pub async fn ensure_sync_server(instances: InstanceManager) -> CmdResult<()> {
+/// Starts the pack sync & co-op server once, the first time anything is shared.
+pub async fn ensure_sync_server(
+    instances: InstanceManager,
+    hub: Arc<elysium_core::sync::CoopHub>,
+) -> CmdResult<()> {
     use std::sync::atomic::Ordering;
     if SERVING.swap(true, Ordering::SeqCst) {
         return Ok(());
     }
-    elysium_core::sync::serve(instances, elysium_core::sync::PORT)
+    elysium_core::sync::serve_with_hub(instances, elysium_core::sync::PORT, hub)
         .await
         .map(|_| ())
         .map_err(|e| {
@@ -1256,13 +1588,28 @@ pub struct ShareView {
 #[tauri::command]
 pub async fn share_start(state: State<'_, AppState>, id: String) -> CmdResult<ShareView> {
     let inst = state.instances.get(&id).map_err(err)?;
+    let was_shared = elysium_core::sync::is_read_only_shared(&inst);
     let token = elysium_core::sync::start_sharing(&inst).map_err(err)?;
-    ensure_sync_server(state.instances.clone()).await?;
+    if let Err(e) = ensure_sync_server(state.instances.clone(), Arc::clone(&state.coop_hub)).await {
+        if !was_shared {
+            let _ = elysium_core::sync::stop_sharing(&inst);
+        }
+        return Err(e);
+    }
     let reach = elysium_core::sync::reach(&state.http).await;
+    if reach.addrs.is_empty() {
+        if !was_shared {
+            let _ = elysium_core::sync::stop_sharing(&inst);
+        }
+        return Err(
+            "Couldn't find a network address for this PC. Check your internet connection.".into(),
+        );
+    }
     let code = elysium_core::sync::ShareCode {
         addrs: reach.addrs,
         token,
         name: inst.config.name.clone(),
+        role: elysium_core::sync::ShareRole::ReadOnly,
     };
     Ok(ShareView {
         code: code.encode(),
@@ -1276,33 +1623,211 @@ pub fn share_stop(state: State<'_, AppState>, id: String) -> CmdResult<()> {
     elysium_core::sync::stop_sharing(&state.instances.get(&id).map_err(err)?).map_err(err)
 }
 
-/// Joins a friend's shared pack as a new instance.
+#[derive(Debug, Serialize)]
+pub struct CoopHostView {
+    pub active: bool,
+    pub code: Option<String>,
+    pub opened: bool,
+    pub port: u16,
+    pub permissions: elysium_core::sync::CoopPermissions,
+    pub custom_addr: Option<String>,
+    pub events: Vec<elysium_core::sync::CoopEvent>,
+}
+
+fn combine_addrs(reach: &elysium_core::sync::Reach, custom_addr: Option<&str>) -> Vec<String> {
+    let mut addrs = Vec::new();
+    if let Some(c) = custom_addr {
+        addrs.push(c.to_owned());
+    }
+    for a in &reach.addrs {
+        if !addrs.contains(a) {
+            addrs.push(a.clone());
+        }
+    }
+    addrs
+}
+
 #[tauri::command]
-pub fn sync_join(state: State<'_, AppState>, code: String) -> CmdResult<u64> {
-    elysium_core::sync::ShareCode::decode(&code).map_err(err)?;
+pub async fn coop_host_status(state: State<'_, AppState>, id: String) -> CmdResult<CoopHostView> {
+    let inst = state.instances.get(&id).map_err(err)?;
+    let events = state.coop_hub.events_for(&inst.id);
+    let Some(cfg) = elysium_core::sync::coop_host_config(&inst) else {
+        return Ok(CoopHostView {
+            active: false,
+            code: None,
+            opened: false,
+            port: elysium_core::sync::PORT,
+            permissions: elysium_core::sync::CoopPermissions::default(),
+            custom_addr: None,
+            events,
+        });
+    };
+    ensure_sync_server(state.instances.clone(), Arc::clone(&state.coop_hub)).await?;
+    let reach = elysium_core::sync::reach(&state.http).await;
+    let addrs = combine_addrs(&reach, cfg.custom_addr.as_deref());
+    let code = if addrs.is_empty() {
+        None
+    } else {
+        Some(
+            elysium_core::sync::ShareCode {
+                addrs,
+                token: cfg.token,
+                name: inst.config.name.clone(),
+                role: elysium_core::sync::ShareRole::Coop,
+            }
+            .encode(),
+        )
+    };
+    Ok(CoopHostView {
+        active: true,
+        code,
+        opened: reach.opened,
+        port: elysium_core::sync::PORT,
+        permissions: cfg.permissions,
+        custom_addr: cfg.custom_addr,
+        events,
+    })
+}
+
+#[tauri::command]
+pub async fn coop_start(
+    state: State<'_, AppState>,
+    id: String,
+    permissions: elysium_core::sync::CoopPermissions,
+    custom_addr: Option<String>,
+) -> CmdResult<CoopHostView> {
+    let inst = state.instances.get(&id).map_err(err)?;
+    let was_coop = elysium_core::sync::is_coop_host(&inst);
+    let token =
+        elysium_core::sync::start_coop(&inst, permissions, custom_addr.as_deref()).map_err(err)?;
+    if let Err(e) = ensure_sync_server(state.instances.clone(), Arc::clone(&state.coop_hub)).await {
+        if !was_coop {
+            let _ = elysium_core::sync::stop_coop(&inst);
+        }
+        return Err(e);
+    }
+    let cfg = elysium_core::sync::coop_host_config(&inst);
+    let normalized_custom = cfg.as_ref().and_then(|c| c.custom_addr.clone());
+    let reach = elysium_core::sync::reach(&state.http).await;
+    let addrs = combine_addrs(&reach, normalized_custom.as_deref());
+    if addrs.is_empty() {
+        if !was_coop {
+            let _ = elysium_core::sync::stop_coop(&inst);
+        }
+        return Err(
+            "Couldn't find a network address for this PC. Check your connection or enter a custom address."
+                .into(),
+        );
+    }
+    let code = elysium_core::sync::ShareCode {
+        addrs,
+        token,
+        name: inst.config.name.clone(),
+        role: elysium_core::sync::ShareRole::Coop,
+    }
+    .encode();
+    Ok(CoopHostView {
+        active: true,
+        code: Some(code),
+        opened: reach.opened,
+        port: elysium_core::sync::PORT,
+        permissions,
+        custom_addr: normalized_custom,
+        events: state.coop_hub.events_for(&inst.id),
+    })
+}
+
+#[tauri::command]
+pub async fn coop_regenerate(state: State<'_, AppState>, id: String) -> CmdResult<CoopHostView> {
+    let inst = state.instances.get(&id).map_err(err)?;
+    elysium_core::sync::regenerate_coop_token(&inst).map_err(err)?;
+    coop_host_status(state, id).await
+}
+
+#[tauri::command]
+pub fn coop_stop(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    elysium_core::sync::stop_coop(&state.instances.get(&id).map_err(err)?).map_err(err)
+}
+
+#[tauri::command]
+pub fn coop_host_events(
+    state: State<'_, AppState>,
+    id: String,
+) -> CmdResult<Vec<elysium_core::sync::CoopEvent>> {
+    let inst = state.instances.get(&id).map_err(err)?;
+    Ok(state.coop_hub.events_for(&inst.id))
+}
+
+#[tauri::command]
+pub fn coop_join(
+    state: State<'_, AppState>,
+    code: String,
+    actor: Option<String>,
+) -> CmdResult<u64> {
+    let parsed = elysium_core::sync::ShareCode::decode(&code).map_err(err)?;
     let (http, instances, paths) = (
         state.http.clone(),
         state.instances.clone(),
         state.paths.clone(),
     );
+    let default_actor = lock(&state.accounts).active().map(|a| a.username.clone());
+    let chosen_actor = actor
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or(default_actor);
     let concurrency = lock(&state.settings).concurrent_downloads.clamp(1, 64);
-    let (id, progress, job) = state.jobs.start("Joining a shared pack".to_owned());
+    let title = if parsed.role == elysium_core::sync::ShareRole::Coop {
+        format!("Joining {} (Co-op)", parsed.name)
+    } else {
+        format!("Joining {}", parsed.name)
+    };
+    let (id, progress, job) = state.jobs.start(title);
     tauri::async_runtime::spawn(async move {
-        let r = elysium_core::sync::join(&http, &instances, &code, concurrency, progress)
-            .await
-            .map(|instance_id| {
-                seed_options(&paths, &instances, &instance_id);
-                modpack::PackImport {
-                    instance_id,
-                    manual: Vec::new(),
-                }
-            });
+        let r = elysium_core::sync::join_with_actor(
+            &http,
+            &instances,
+            &code,
+            chosen_actor.as_deref(),
+            concurrency,
+            progress,
+        )
+        .await
+        .map(|instance_id| {
+            seed_options(&paths, &instances, &instance_id);
+            modpack::PackImport {
+                instance_id,
+                manual: Vec::new(),
+            }
+        });
         jobs::finish(&job, r);
     });
     Ok(id)
 }
 
-/// Pulls the owner's latest changes into a synced instance.
+#[tauri::command]
+pub async fn coop_guest_status(
+    state: State<'_, AppState>,
+    id: String,
+) -> CmdResult<elysium_core::sync::CoopGuestStatus> {
+    let inst = state.instances.get(&id).map_err(err)?;
+    elysium_core::sync::coop_guest_status(&state.http, &inst)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+pub fn coop_set_actor(state: State<'_, AppState>, id: String, actor: String) -> CmdResult<String> {
+    let inst = state.instances.get(&id).map_err(err)?;
+    elysium_core::sync::coop_set_actor(&inst, &actor).map_err(err)
+}
+
+/// Joins a friend's shared pack (or co-op pack) as a new instance.
+#[tauri::command]
+pub fn sync_join(state: State<'_, AppState>, code: String) -> CmdResult<u64> {
+    coop_join(state, code, None)
+}
+
+/// Pulls the owner's latest changes into a synced or co-op instance.
 #[tauri::command]
 pub fn sync_now(state: State<'_, AppState>, id: String) -> CmdResult<u64> {
     let (http, instances) = (state.http.clone(), state.instances.clone());
@@ -1315,31 +1840,164 @@ pub fn sync_now(state: State<'_, AppState>, id: String) -> CmdResult<u64> {
     Ok(job_id)
 }
 
-#[tauri::command(async)]
+#[tauri::command]
+pub async fn config_list(
+    state: State<'_, AppState>,
+    id: String,
+) -> CmdResult<Vec<elysium_core::configs::ConfigFileInfo>> {
+    let inst = state.instances.get(&id).map_err(err)?;
+    tokio::task::spawn_blocking(move || elysium_core::configs::list(&inst))
+        .await
+        .map_err(err)?
+        .map_err(err)
+}
+
+#[tauri::command]
+pub async fn config_read(
+    state: State<'_, AppState>,
+    id: String,
+    path: String,
+) -> CmdResult<elysium_core::configs::ConfigContent> {
+    let inst = state.instances.get(&id).map_err(err)?;
+    tokio::task::spawn_blocking(move || elysium_core::configs::read(&inst, &path))
+        .await
+        .map_err(err)?
+        .map_err(err)
+}
+
+#[tauri::command]
+pub async fn config_write(
+    state: State<'_, AppState>,
+    id: String,
+    path: String,
+    content: String,
+    base_sha1: Option<String>,
+    force: Option<bool>,
+) -> CmdResult<elysium_core::sync::ConfigSaveOutcome> {
+    let inst = state.instances.get(&id).map_err(err)?;
+    if elysium_core::sync::is_coop_guest(&inst) {
+        return elysium_core::sync::coop_push_config(
+            &state.http,
+            &inst,
+            &path,
+            &content,
+            base_sha1.as_deref(),
+            force.unwrap_or(false),
+        )
+        .await
+        .map_err(err);
+    }
+    let existed = elysium_core::configs::exists(&inst, &path);
+    let inst_copy = inst.clone();
+    let path_copy = path.clone();
+    let saved = tokio::task::spawn_blocking(move || {
+        elysium_core::configs::write(&inst_copy, &path_copy, &content)
+    })
+    .await
+    .map_err(err)?
+    .map_err(err)?;
+    if elysium_core::sync::is_coop_host(&inst) {
+        state.coop_hub.record(
+            &inst.id,
+            "Host",
+            if existed {
+                elysium_core::sync::CoopAction::Updated
+            } else {
+                elysium_core::sync::CoopAction::Added
+            },
+            &saved.path,
+            None,
+        );
+    }
+    Ok(elysium_core::sync::ConfigSaveOutcome::Saved { file: saved })
+}
+
+#[tauri::command]
+pub async fn config_delete(state: State<'_, AppState>, id: String, path: String) -> CmdResult<()> {
+    let inst = state.instances.get(&id).map_err(err)?;
+    if elysium_core::sync::is_coop_guest(&inst) {
+        elysium_core::sync::coop_delete_file(&state.http, &inst, &path)
+            .await
+            .map_err(err)?;
+    }
+    let inst_copy = inst.clone();
+    let path_copy = path.clone();
+    tokio::task::spawn_blocking(move || elysium_core::configs::delete(&inst_copy, &path_copy))
+        .await
+        .map_err(err)?
+        .map_err(err)?;
+    if elysium_core::sync::is_coop_host(&inst) {
+        state.coop_hub.record(
+            &inst.id,
+            "Host",
+            elysium_core::sync::CoopAction::Removed,
+            &path,
+            None,
+        );
+    }
+    Ok(())
+}
+
+#[tauri::command]
 pub fn export_pack(state: State<'_, AppState>, id: String, path: PathBuf) -> CmdResult<()> {
     let inst = state.instances.get(&id).map_err(err)?;
     modpack::export_mrpack(&inst, &path).map_err(err)
 }
 
-#[tauri::command(async)]
+#[tauri::command]
 pub fn content_list(state: State<'_, AppState>, id: String) -> CmdResult<Vec<InstalledContent>> {
     content_install::list(&state.instances.get(&id).map_err(err)?).map_err(err)
 }
 
 #[tauri::command]
-pub fn content_set_enabled(
+pub async fn content_set_enabled(
     state: State<'_, AppState>,
     id: String,
     file: String,
     enabled: bool,
 ) -> CmdResult<()> {
-    content_install::set_enabled(&state.instances.get(&id).map_err(err)?, &file, enabled)
-        .map_err(err)
+    let inst = state.instances.get(&id).map_err(err)?;
+    if elysium_core::sync::is_coop_guest(&inst) {
+        elysium_core::sync::coop_toggle_content(&state.http, &inst, &file, enabled)
+            .await
+            .map_err(err)?;
+    }
+    content_install::set_enabled(&inst, &file, enabled).map_err(err)?;
+    if elysium_core::sync::is_coop_host(&inst) {
+        state.coop_hub.record(
+            &inst.id,
+            "Host",
+            if enabled {
+                elysium_core::sync::CoopAction::Enabled
+            } else {
+                elysium_core::sync::CoopAction::Disabled
+            },
+            &file,
+            None,
+        );
+    }
+    Ok(())
 }
 
 #[tauri::command]
-pub fn content_remove(state: State<'_, AppState>, id: String, file: String) -> CmdResult<()> {
-    content_install::remove(&state.instances.get(&id).map_err(err)?, &file).map_err(err)
+pub async fn content_remove(state: State<'_, AppState>, id: String, file: String) -> CmdResult<()> {
+    let inst = state.instances.get(&id).map_err(err)?;
+    if elysium_core::sync::is_coop_guest(&inst) {
+        elysium_core::sync::coop_delete_file(&state.http, &inst, &file)
+            .await
+            .map_err(err)?;
+    }
+    content_install::remove(&inst, &file).map_err(err)?;
+    if elysium_core::sync::is_coop_host(&inst) {
+        state.coop_hub.record(
+            &inst.id,
+            "Host",
+            elysium_core::sync::CoopAction::Removed,
+            &file,
+            None,
+        );
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1351,7 +2009,7 @@ pub async fn content_updates(
     state.content().check_updates(&inst).await.map_err(err)
 }
 
-#[tauri::command(async)]
+#[tauri::command]
 pub fn worlds(state: State<'_, AppState>, id: String) -> CmdResult<Vec<String>> {
     let saves = state
         .instances
@@ -1427,7 +2085,7 @@ pub fn set_curseforge_key(state: State<'_, AppState>, key: String) -> CmdResult<
     let key = key.trim();
     if key.is_empty() {
         state.secrets.delete(CURSEFORGE_KEY);
-        return Ok(false);
+        return Ok(!state.curseforge_key().is_empty());
     }
     let persisted = state.secrets.set(CURSEFORGE_KEY, key);
     if !persisted {
@@ -1451,15 +2109,18 @@ pub async fn msa_start(app: AppHandle, state: State<'_, AppState>) -> CmdResult<
     let auth = state.msa()?;
     let code = auth.start().await.map_err(err)?;
     let cancel = Arc::new(AtomicBool::new(false));
-    {
+    let attempt = {
         let mut m = lock(&state.msa);
         m.cancel.store(true, Ordering::Relaxed);
+        let next_attempt = m.attempt.wrapping_add(1);
         *m = MsaLogin {
+            attempt: next_attempt,
             code: Some(code.clone()),
             cancel: Arc::clone(&cancel),
             result: None,
         };
-    }
+        next_attempt
+    };
     let reply = MsaStart {
         user_code: code.user_code.clone(),
         verification_uri: code.verification_uri.clone(),
@@ -1469,12 +2130,18 @@ pub async fn msa_start(app: AppHandle, state: State<'_, AppState>) -> CmdResult<
         let state = app.state::<AppState>();
         let result = auth.wait(&code, || cancel.load(Ordering::Relaxed)).await;
         let result = match result {
-            Ok((account, tokens)) => state.store_microsoft(account, tokens).map(|_| ()),
+            Ok((account, tokens)) => {
+                let name = account.username.clone();
+                state.store_microsoft(account, tokens).map(|_| Some(name))
+            }
             Err(elysium_core::Error::Cancelled) => return,
             Err(e) => Err(e.to_string()),
         };
-        lock(&state.msa).result = Some(result);
-        let _ = app.emit("msa-finished", ());
+        let mut m = lock(&state.msa);
+        if m.attempt == attempt {
+            m.result = Some(result);
+            let _ = app.emit("msa-finished", ());
+        }
     });
     Ok(reply)
 }
@@ -1484,18 +2151,24 @@ pub async fn msa_start(app: AppHandle, state: State<'_, AppState>) -> CmdResult<
 pub enum MsaStatus {
     Idle,
     Waiting,
-    Done { accounts: AccountStore },
-    Failed { message: String },
+    Done {
+        accounts: AccountStore,
+        username: Option<String>,
+    },
+    Failed {
+        message: String,
+    },
 }
 
 #[tauri::command]
 pub fn msa_status(state: State<'_, AppState>) -> MsaStatus {
     let mut m = lock(&state.msa);
     match m.result.take() {
-        Some(Ok(())) => {
+        Some(Ok(username)) => {
             m.code = None;
             MsaStatus::Done {
                 accounts: lock(&state.accounts).clone(),
+                username,
             }
         }
         Some(Err(message)) => {
@@ -1511,7 +2184,9 @@ pub fn msa_status(state: State<'_, AppState>) -> MsaStatus {
 pub fn msa_cancel(state: State<'_, AppState>) {
     let mut m = lock(&state.msa);
     m.cancel.store(true, Ordering::Relaxed);
+    m.attempt = m.attempt.wrapping_add(1);
     m.code = None;
+    m.result = None;
 }
 
 #[tauri::command]
@@ -1527,7 +2202,14 @@ pub async fn upload_skin(
     if account.kind != AccountKind::Microsoft {
         return Err("Skins need a Microsoft account".into());
     }
-    let png = std::fs::read(&path).map_err(|e| format!("Couldn't read {}: {e}", path.display()))?;
+    let meta =
+        std::fs::metadata(&path).map_err(|e| format!("Couldn't read {}: {e}", path.display()))?;
+    if meta.len() > 24 * 1024 {
+        return Err("Skins must be PNG files under 24 KB.".into());
+    }
+    let png = tokio::fs::read(&path)
+        .await
+        .map_err(|e| format!("Couldn't read {}: {e}", path.display()))?;
     let session = state.session_for(&account).await?;
     let updated = state
         .msa()?
@@ -1575,12 +2257,12 @@ pub async fn horizon_minecraft(state: State<'_, AppState>) -> CmdResult<String> 
 // ---------------------------------------------------------------------------
 // Import, backups, performance mods, system
 
-#[tauri::command(async)]
+#[tauri::command]
 pub fn import_scan() -> Vec<elysium_core::import::Foreign> {
     elysium_core::import::scan()
 }
 
-#[tauri::command(async)]
+#[tauri::command]
 pub fn import_scan_folder(path: PathBuf) -> Vec<elysium_core::import::Foreign> {
     // A picked folder may be any launcher's; try each format.
     use elysium_core::import::{ForeignSource, scan_root};
@@ -1649,10 +2331,16 @@ pub fn import_run(
                 Err(e) => failed.push(format!("{}: {e}", f.name)),
             }
         }
-        jobs::finish(
-            &job,
-            Ok::<_, elysium_core::Error>(serde_json::json!({ "imported": ok, "failed": failed })),
-        );
+        if progress.is_cancelled() {
+            jobs::finish::<serde_json::Value>(&job, Err(elysium_core::Error::Cancelled));
+        } else {
+            jobs::finish(
+                &job,
+                Ok::<_, elysium_core::Error>(
+                    serde_json::json!({ "imported": ok, "failed": failed }),
+                ),
+            );
+        }
     });
     Ok(id)
 }
@@ -1678,7 +2366,7 @@ pub async fn share_files(
     .map_err(err)
 }
 
-#[tauri::command(async)]
+#[tauri::command]
 pub fn backups(
     state: State<'_, AppState>,
     id: String,
@@ -1729,11 +2417,19 @@ fn state_is_running(state: &AppState, id: &str) -> bool {
         .is_some_and(|s| s.phase().is_active())
 }
 
-/// Well-known performance mods for Fabric and Quilt, by Modrinth slug.
-const PERFORMANCE_MODS: &[&str] = &[
+/// Well-known performance mods per loader family, by Modrinth slug.
+const FABRIC_PERF_MODS: &[&str] = &[
     "sodium",
     "lithium",
     "ferrite-core",
+    "entityculling",
+    "immediatelyfast",
+];
+const FORGE_PERF_MODS: &[&str] = &[
+    "sodium",
+    "embeddium",
+    "ferrite-core",
+    "modernfix",
     "entityculling",
     "immediatelyfast",
 ];
@@ -1741,16 +2437,30 @@ const PERFORMANCE_MODS: &[&str] = &[
 #[tauri::command]
 pub fn install_performance_mods(state: State<'_, AppState>, id: String) -> CmdResult<u64> {
     let inst = state.instances.get(&id).map_err(err)?;
-    if !matches!(inst.config.loader, ModLoader::Fabric | ModLoader::Quilt) {
-        return Err("Performance mods are available for Fabric and Quilt instances".into());
-    }
+    let slugs: &[&str] = match inst.config.loader {
+        ModLoader::Fabric | ModLoader::Quilt => FABRIC_PERF_MODS,
+        ModLoader::Forge | ModLoader::NeoForge => FORGE_PERF_MODS,
+        ModLoader::Vanilla | ModLoader::Horizon => {
+            return Err(
+                "Performance mods need a mod loader (Fabric, Quilt, Forge or NeoForge)".into(),
+            );
+        }
+    };
     let content = state.content();
+    let http = state.http.clone();
+    let hub = Arc::clone(&state.coop_hub);
     let (job_id, progress, job) = state.jobs.start("Adding performance mods");
     tauri::async_runtime::spawn(async move {
         let mut installed = Vec::new();
-        for slug in PERFORMANCE_MODS {
+        let mut have_renderer = false;
+        for slug in slugs {
             if progress.is_cancelled() {
-                break;
+                jobs::finish::<Vec<String>>(&job, Err(elysium_core::Error::Cancelled));
+                return;
+            }
+            // Don't install both Sodium and Embeddium on Forge/NeoForge.
+            if *slug == "embeddium" && have_renderer {
+                continue;
             }
             // Mods without a build for this version are skipped, not fatal.
             if let Ok(r) = content
@@ -1765,6 +2475,30 @@ pub fn install_performance_mods(state: State<'_, AppState>, id: String) -> CmdRe
                 )
                 .await
             {
+                if *slug == "sodium" && !r.installed.is_empty() {
+                    have_renderer = true;
+                }
+                if elysium_core::sync::is_coop_guest(&inst) {
+                    for entry in &r.installed {
+                        let _ = elysium_core::sync::coop_push_file(
+                            &http,
+                            &inst,
+                            &entry.file,
+                            Some(entry),
+                        )
+                        .await;
+                    }
+                } else if elysium_core::sync::is_coop_host(&inst) {
+                    for entry in &r.installed {
+                        hub.record(
+                            &inst.id,
+                            "Host",
+                            elysium_core::sync::CoopAction::Added,
+                            &entry.file,
+                            Some(entry.title.clone()),
+                        );
+                    }
+                }
                 installed.extend(r.installed.into_iter().map(|e| e.title));
             }
         }

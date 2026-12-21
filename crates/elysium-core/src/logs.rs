@@ -43,6 +43,8 @@ pub struct LogParser {
     event: Option<String>,
 }
 
+const MAX_XML_EVENT_BYTES: usize = 256 * 1024;
+
 impl LogParser {
     pub fn feed(&mut self, line: &str) -> Vec<LogLine> {
         if let Some(buf) = &mut self.event {
@@ -52,15 +54,25 @@ impl LogParser {
                 let event = self.event.take().unwrap_or_default();
                 return parse_event(&event);
             }
+            if buf.len() > MAX_XML_EVENT_BYTES {
+                let event = self.event.take().unwrap_or_default();
+                return event.lines().map(plain).collect();
+            }
             return Vec::new();
         }
         if let Some(start) = line.find("<log4j:Event") {
+            let mut out = Vec::new();
+            let prefix = line[..start].trim_end();
+            if !prefix.is_empty() {
+                out.push(plain(prefix));
+            }
             let rest = &line[start..];
             if rest.contains("</log4j:Event>") {
-                return parse_event(rest);
+                out.extend(parse_event(rest));
+                return out;
             }
             self.event = Some(rest.to_owned());
-            return Vec::new();
+            return out;
         }
         vec![plain(line)]
     }
@@ -111,16 +123,19 @@ fn attr<'a>(event: &'a str, name: &str) -> Option<&'a str> {
     Some(&event[start..start + len])
 }
 
-fn cdata_in<'a>(event: &'a str, tag: &str) -> Option<&'a str> {
+fn cdata_in(event: &str, tag: &str) -> Option<String> {
     let open = format!("<log4j:{tag}>");
     let body = &event[event.find(&open)? + open.len()..];
     let body = &body[..body.find(&format!("</log4j:{tag}>"))?];
     let body = body.trim();
-    Some(
-        body.strip_prefix("<![CDATA[")
-            .and_then(|b| b.strip_suffix("]]>"))
-            .unwrap_or(body),
-    )
+    if let Some(inner) = body
+        .strip_prefix("<![CDATA[")
+        .and_then(|b| b.strip_suffix("]]>"))
+    {
+        Some(inner.replace("]]]]><![CDATA[>", "]]>"))
+    } else {
+        Some(unescape(body))
+    }
 }
 
 fn unescape(s: &str) -> String {

@@ -235,12 +235,18 @@ impl Settings {
             .min_memory_mb
             .unwrap_or(self.min_memory_mb)
             .clamp(128, max);
+        let user_args = split_args(o.jvm_args.as_deref().unwrap_or(&self.jvm_args));
         let mut jvm_args = Vec::new();
-        if self.optimized_java_flags {
+        // Skip G1GC preset when the user explicitly chose another garbage collector (the
+        // JVM refuses to start if two `-XX:+Use*GC` flags are passed together).
+        let user_chose_gc = user_args
+            .iter()
+            .any(|a| a.starts_with("-XX:+Use") && a.ends_with("GC") && a != "-XX:+UseG1GC");
+        if self.optimized_java_flags && !user_chose_gc {
             jvm_args.extend(optimized_flags(max));
         }
         // User arguments come last so they can override the preset.
-        jvm_args.extend(split_args(o.jvm_args.as_deref().unwrap_or(&self.jvm_args)));
+        jvm_args.extend(user_args);
         EffectiveSettings {
             java_path: o.java_path.clone().or_else(|| self.java_path.clone()),
             min_memory_mb: min,
@@ -408,6 +414,13 @@ mod tests {
         }
         .effective(&InstanceOverrides::default());
         assert!(off.jvm_args.is_empty());
+
+        let zgc = Settings {
+            jvm_args: "-XX:+UseZGC".into(),
+            ..Default::default()
+        }
+        .effective(&InstanceOverrides::default());
+        assert_eq!(zgc.jvm_args, ["-XX:+UseZGC"]);
     }
 
     #[test]

@@ -51,10 +51,8 @@ impl Paths {
         self.assets_dir().join("indexes").join(format!("{id}.json"))
     }
     pub fn asset_object(&self, hash: &str) -> PathBuf {
-        self.assets_dir()
-            .join("objects")
-            .join(&hash[..2])
-            .join(hash)
+        let prefix: String = hash.chars().take(2).collect();
+        self.assets_dir().join("objects").join(prefix).join(hash)
     }
     pub fn virtual_assets_dir(&self, id: &str) -> PathBuf {
         self.assets_dir().join("virtual").join(id)

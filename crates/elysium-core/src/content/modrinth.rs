@@ -272,8 +272,6 @@ impl Modrinth {
             categories: Vec<String>,
             #[serde(default)]
             gallery: Vec<Value>,
-            #[serde(default)]
-            team: String,
         }
         let p: Raw = self.get(&format!("/project/{id}"), &[]).await?;
         let website = Some(format!(
@@ -297,7 +295,7 @@ impl Modrinth {
                 slug: p.slug,
                 title: p.title,
                 summary: p.description,
-                author: p.team,
+                author: String::new(),
                 icon_url: p.icon_url,
                 downloads: p.downloads,
                 updated: p.updated,
@@ -334,6 +332,33 @@ impl Modrinth {
     pub async fn version(&self, id: &str) -> Result<ProjectVersion> {
         let raw: RawVersion = self.get(&format!("/version/{id}"), &[]).await?;
         Ok(raw.into())
+    }
+
+    /// Batch project metadata lookup by project IDs (for hydrating `.mrpack` mod titles/icons).
+    pub async fn projects_by_id(
+        &self,
+        ids: &[String],
+    ) -> Result<HashMap<String, (String, Option<String>)>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        #[derive(Deserialize)]
+        struct Brief {
+            id: String,
+            title: String,
+            #[serde(default)]
+            icon_url: Option<String>,
+        }
+        let mut out = HashMap::new();
+        for chunk in ids.chunks(100) {
+            let list: Vec<Brief> = self
+                .get("/projects", &[("ids", json!(chunk).to_string())])
+                .await?;
+            for p in list {
+                out.insert(p.id, (p.title, p.icon_url.filter(|u| !u.is_empty())));
+            }
+        }
+        Ok(out)
     }
 
     /// Looks files up by SHA-1; returns the versions Modrinth knows, keyed by hash.

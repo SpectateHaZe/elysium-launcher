@@ -8,12 +8,20 @@ function plural(n: number, word: string) {
 }
 
 /** Installs a project (or a specific version) into the Discover target instance. */
-export async function installProject(hit: ProjectHit, versionId: string | null = null, world: string | null = null) {
-  if (hit.kind === "modpack") return installModpack(hit, versionId);
+export async function installProject(
+  hit: ProjectHit,
+  versionId: string | null = null,
+  world: string | null = null,
+  replaceFile: string | null = null,
+): Promise<boolean> {
+  if (hit.kind === "modpack") {
+    await installModpack(hit, versionId);
+    return true;
+  }
   const instanceId = app.targetId;
   if (!instanceId) {
     app.toast("Choose an instance to install into");
-    return;
+    return false;
   }
   try {
     const job = await api.installContent({
@@ -24,26 +32,35 @@ export async function installProject(hit: ProjectHit, versionId: string | null =
       kind: hit.kind,
       world,
       title: hit.title,
+      replace_file: replaceFile,
     });
     pending.add(key(hit));
-    app.watchJob(job, (j) => {
-      pending.delete(key(hit));
-      void app.dismissJob(j.id);
-      if (j.state.kind === "failed") {
-        app.toast(j.state.message);
-        return;
-      }
-      if (j.state.kind !== "done") return;
-      const r = j.state.result as InstallReport;
-      const deps = r.installed.length - 1;
-      let text = `Installed ${hit.title}${deps > 0 ? ` and ${plural(deps, "dependency")}` : ""}`;
-      if (r.via_modrinth.length) text += `. ${r.via_modrinth.join(", ")} came from Modrinth`;
-      app.toast(text);
-      if (r.manual.length) app.manual = { instanceId, items: r.manual };
-      installedVersion.bump();
+    return await new Promise<boolean>((resolve) => {
+      app.watchJob(job, (j) => {
+        pending.delete(key(hit));
+        void app.dismissJob(j.id);
+        if (j.state.kind === "failed") {
+          app.toast(j.state.message);
+          resolve(false);
+          return;
+        }
+        if (j.state.kind !== "done") {
+          resolve(false);
+          return;
+        }
+        const r = j.state.result as InstallReport;
+        const deps = r.installed.length - 1;
+        let text = `${replaceFile ? "Updated" : "Installed"} ${hit.title}${deps > 0 ? ` and ${plural(deps, "dependency")}` : ""}`;
+        if (r.via_modrinth.length) text += `. ${r.via_modrinth.join(", ")} came from Modrinth`;
+        app.toast(text);
+        if (r.manual.length) app.mergeManual(instanceId, r.manual);
+        installedVersion.bump();
+        resolve(true);
+      });
     });
   } catch (e) {
     app.toast(errorText(e));
+    return false;
   }
 }
 
@@ -81,7 +98,7 @@ export async function finishPackImport(r: PackImport, title: string) {
   app.selectedId = r.instance_id;
   app.route = { name: "home" };
   app.toast(`${title} is ready to play`);
-  if (r.manual.length) app.manual = { instanceId: r.instance_id, items: r.manual };
+  if (r.manual.length) app.mergeManual(r.instance_id, r.manual);
 }
 
 /** Imports a .mrpack or CurseForge export zip, from a picker when no path is given. Throws if starting fails. */

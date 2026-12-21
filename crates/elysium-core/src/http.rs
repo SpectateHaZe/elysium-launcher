@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use futures::{StreamExt, TryStreamExt};
@@ -15,6 +16,7 @@ use crate::progress::Progress;
 
 const USER_AGENT: &str = concat!("ElysiumLauncher/", env!("CARGO_PKG_VERSION"));
 const RETRIES: u32 = 3;
+static PART_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// A file to download and where to put it.
 #[derive(Debug, Clone)]
@@ -107,12 +109,18 @@ impl Http {
     /// Downloads one file, verifying its SHA-1 when known. Returns bytes transferred.
     pub async fn download(&self, task: &DownloadTask, progress: Option<&Progress>) -> Result<u64> {
         let mut attempt = 0;
+        let mut reported = 0u64;
         loop {
-            match self.download_once(task, progress).await {
+            match self.download_once(task, progress, &mut reported).await {
                 Ok(n) => return Ok(n),
                 Err(Error::Http(e)) if attempt + 1 < RETRIES && is_transient(&e) => {
                     attempt += 1;
                     tracing::warn!(url = %task.url, attempt, "download failed, retrying: {e}");
+                    tokio::time::sleep(backoff(attempt)).await;
+                }
+                Err(Error::Checksum { .. }) if attempt + 1 < RETRIES => {
+                    attempt += 1;
+                    tracing::warn!(url = %task.url, attempt, "checksum mismatch, retrying");
                     tokio::time::sleep(backoff(attempt)).await;
                 }
                 Err(e) => return Err(e),
@@ -120,37 +128,60 @@ impl Http {
         }
     }
 
-    async fn download_once(&self, task: &DownloadTask, progress: Option<&Progress>) -> Result<u64> {
+    async fn download_once(
+        &self,
+        task: &DownloadTask,
+        progress: Option<&Progress>,
+        reported: &mut u64,
+    ) -> Result<u64> {
         if let Some(parent) = task.path.parent() {
             tokio::fs::create_dir_all(parent).await.at(parent)?;
         }
-        let part = part_path(&task.path);
-        let resp = self
-            .client
-            .get(&task.url)
-            .send()
-            .await?
-            .error_for_status()?;
-        let mut file = tokio::fs::File::create(&part).await.at(&part)?;
-        let mut hasher = Sha1::new();
-        let mut written = 0u64;
-        let mut stream = resp.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            if let Some(p) = progress {
-                p.check()?;
+        let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut part_name = part_path(&task.path)
+            .file_name()
+            .unwrap_or_default()
+            .to_os_string();
+        part_name.push(format!(".{seq}"));
+        let part = task.path.with_file_name(part_name);
+        let write_result = async {
+            let resp = self
+                .client
+                .get(&task.url)
+                .send()
+                .await?
+                .error_for_status()?;
+            let mut file = tokio::fs::File::create(&part).await.at(&part)?;
+            let mut hasher = Sha1::new();
+            let mut written = 0u64;
+            let mut stream = resp.bytes_stream();
+            while let Some(chunk) = stream.next().await {
+                if let Some(p) = progress {
+                    p.check()?;
+                }
+                let chunk = chunk?;
+                hasher.update(&chunk);
+                file.write_all(&chunk).await.at(&part)?;
+                written += chunk.len() as u64;
+                if let Some(p) = progress
+                    && written > *reported
+                {
+                    p.advance(written - *reported);
+                    *reported = written;
+                }
             }
-            let chunk = chunk?;
-            hasher.update(&chunk);
-            file.write_all(&chunk).await.at(&part)?;
-            written += chunk.len() as u64;
-            if let Some(p) = progress {
-                p.advance(chunk.len() as u64);
-            }
+            file.flush().await.at(&part)?;
+            drop(file);
+            Ok::<_, Error>((written, hex(&hasher.finalize())))
         }
-        file.flush().await.at(&part)?;
-        drop(file);
-
-        let actual = hex(&hasher.finalize());
+        .await;
+        let (written, actual) = match write_result {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&part).await;
+                return Err(e);
+            }
+        };
         if let Some(expected) = &task.sha1
             && !expected.eq_ignore_ascii_case(&actual)
         {
@@ -161,7 +192,10 @@ impl Http {
                 actual,
             });
         }
-        tokio::fs::rename(&part, &task.path).await.at(&task.path)?;
+        if let Err(e) = tokio::fs::rename(&part, &task.path).await.at(&task.path) {
+            let _ = tokio::fs::remove_file(&part).await;
+            return Err(e);
+        }
         if task.executable {
             set_executable(&task.path)?;
         }

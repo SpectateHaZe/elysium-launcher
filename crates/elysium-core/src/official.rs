@@ -91,6 +91,7 @@ pub async fn ensure_launcher(
         let dest = paths.root().join("launcher");
         let file = std::fs::File::open(&archive).at(&archive)?;
         let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(file));
+        tar.set_preserve_permissions(true);
         for entry in tar.entries().at(&archive)? {
             entry.at(&archive)?.unpack_in(&dest).at(&dest)?;
         }
@@ -163,6 +164,17 @@ pub fn write_profile(
         format!("-Xms{}M", settings.min_memory_mb),
     ];
     java_args.extend(settings.jvm_args.iter().cloned());
+    let java_args_str = java_args
+        .iter()
+        .map(|a| {
+            if a.is_empty() || a.chars().any(char::is_whitespace) {
+                format!("\"{}\"", a.replace('"', "\\\""))
+            } else {
+                a.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
     let mut profile = json!({
         "name": instance.config.name,
         "type": "custom",
@@ -170,7 +182,7 @@ pub fn write_profile(
         "lastUsed": now,
         "lastVersionId": version_id,
         "gameDir": instance.game_dir().to_string_lossy(),
-        "javaArgs": java_args.join(" "),
+        "javaArgs": java_args_str,
         "icon": "Grass",
     });
     if let Some(r) = settings.resolution {

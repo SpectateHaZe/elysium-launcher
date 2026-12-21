@@ -5,11 +5,13 @@
   import JavaField from "./JavaField.svelte";
   import Row from "./Row.svelte";
   import AppearanceSettings from "./AppearanceSettings.svelte";
-  import { bytes } from "../lib/format";
+  import { bytes, memory } from "../lib/format";
 
   const s = $derived(app.settings!);
 
   let cfKey = $state("");
+  let dlDraft = $state<number | null>(null);
+  const dlCount = $derived(dlDraft ?? s.concurrent_downloads);
   let sys = $state<SystemInfo | null>(null);
   $effect(() => {
     api.systemInfo().then((i) => (sys = i)).catch(() => {});
@@ -47,6 +49,7 @@
     e.preventDefault();
     try {
       app.curseforgeConfigured = await api.setCurseforgeKey(cfKey);
+      app.curseforgeCustomKey = true;
       cfKey = "";
       app.toast("CurseForge key saved");
     } catch (err) {
@@ -55,9 +58,16 @@
   }
 
   async function removeKey() {
-    app.curseforgeConfigured = await api.setCurseforgeKey("");
-    app.toast("CurseForge key removed");
+    try {
+      app.curseforgeConfigured = await api.setCurseforgeKey("");
+      app.curseforgeCustomKey = false;
+      app.toast(app.curseforgeBuiltin ? "Removed your key; using built-in CurseForge access" : "CurseForge key removed");
+    } catch (err) {
+      app.toast(errorText(err));
+    }
   }
+
+  const clamp = (n: number, lo: number, hi: number, fallback: number) => (Number.isFinite(n) ? Math.min(hi, Math.max(lo, Math.round(n))) : fallback);
 
   function set(patch: Partial<Settings>) {
     void app.saveSettings({ ...s, ...patch });
@@ -99,10 +109,10 @@
     <h2 class="title-l">Play</h2>
     <div class="group">
       <Row title="Always open games in the Minecraft Launcher" description="Like the CurseForge app: Elysium installs everything, then the official launcher signs you in and starts the game. Without an account here, this happens automatically.">
-        <input class="switch" type="checkbox" checked={s.always_official_launcher} onchange={(e) => set({ always_official_launcher: e.currentTarget.checked })} />
+        <input class="switch" type="checkbox" aria-label="Always open games in the Minecraft Launcher" checked={s.always_official_launcher} onchange={(e) => set({ always_official_launcher: e.currentTarget.checked })} />
       </Row>
       <Row title="Back up worlds before playing" description="At most once a day per instance. Restore them from the instance's settings.">
-        <input class="switch" type="checkbox" checked={s.auto_backup} onchange={(e) => set({ auto_backup: e.currentTarget.checked })} />
+        <input class="switch" type="checkbox" aria-label="Back up worlds before playing" checked={s.auto_backup} onchange={(e) => set({ auto_backup: e.currentTarget.checked })} />
       </Row>
       {#if s.auto_backup}
         <Row title="Backups to keep" description="For each world">
@@ -112,10 +122,10 @@
         </Row>
       {/if}
       <Row title="Ask before deleting instances" description="Shared instances are deleted from the launcher they came from too.">
-        <input class="switch" type="checkbox" checked={s.confirm_delete} onchange={(e) => set({ confirm_delete: e.currentTarget.checked })} />
+        <input class="switch" type="checkbox" aria-label="Ask before deleting instances" checked={s.confirm_delete} onchange={(e) => set({ confirm_delete: e.currentTarget.checked })} />
       </Row>
       <Row title="Store identical mods once (experimental)" description="Instances that use the same mod or pack file share one copy on disk. Each instance still works on its own, and removing a mod from one leaves the others alone.">
-        <input class="switch" type="checkbox" checked={s.share_files} onchange={(e) => toggleShare(e.currentTarget.checked)} />
+        <input class="switch" type="checkbox" aria-label="Store identical mods once" checked={s.share_files} onchange={(e) => toggleShare(e.currentTarget.checked)} />
       </Row>
       {#if s.share_files}
         <Row title={sharing ? "Looking for identical files" : shared ? `Saving ${bytes(shared.saved)}` : "Shared storage is on"} description="Runs when you turn it on. Run it again after adding instances or mods.">
@@ -124,7 +134,7 @@
       {/if}
       {#if sys?.discord_available}
         <Row title="Show what you're playing on Discord">
-          <input class="switch" type="checkbox" checked={s.discord_presence} onchange={(e) => set({ discord_presence: e.currentTarget.checked })} />
+          <input class="switch" type="checkbox" aria-label="Show what you're playing on Discord" checked={s.discord_presence} onchange={(e) => set({ discord_presence: e.currentTarget.checked })} />
         </Row>
       {/if}
     </div>
@@ -134,7 +144,7 @@
     <h2 class="title-l">Java</h2>
     <div class="group">
     <Row title="Manage Java automatically" description="Downloads the exact Java each Minecraft version was built for">
-      <input class="switch" type="checkbox" checked={s.java_path === null} onchange={(e) => set({ java_path: e.currentTarget.checked ? null : "" })} />
+      <input class="switch" type="checkbox" aria-label="Manage Java automatically" checked={s.java_path === null} onchange={(e) => set({ java_path: e.currentTarget.checked ? null : "" })} />
       {#snippet below()}
         {#if s.java_path !== null}
           <JavaField path={s.java_path} onchange={(java_path) => set({ java_path })} />
@@ -142,7 +152,7 @@
       {/snippet}
     </Row>
     <Row title="Optimized Java flags" description="Tuned garbage collection for smoother frame times. Your own arguments below still apply.">
-      <input class="switch" type="checkbox" checked={s.optimized_java_flags} onchange={(e) => set({ optimized_java_flags: e.currentTarget.checked })} />
+      <input class="switch" type="checkbox" aria-label="Optimized Java flags" checked={s.optimized_java_flags} onchange={(e) => set({ optimized_java_flags: e.currentTarget.checked })} />
     </Row>
     <Row title="Java arguments" description="Extra flags for every instance. Quote values that contain spaces.">
       {#snippet below()}
@@ -159,7 +169,7 @@
     <h2 class="title-l">Memory</h2>
     <div class="group">
     <p class="body-m muted lead">
-      {#if sys}This PC has {Math.round(sys.total_memory_mb / 1024)} GB. We recommend {sys.recommended_max_mb / 1024} GB for Minecraft{s.max_memory_mb !== sys.recommended_max_mb ? "" : ", which is what's set"}.{:else}4 to 8 GB suits most modpacks. Vanilla runs well on less.{/if}
+      {#if sys}This PC has {Math.round(sys.total_memory_mb / 1024)} GB. We recommend {memory(sys.recommended_max_mb)} for Minecraft{s.max_memory_mb !== sys.recommended_max_mb ? "" : ", which is what's set"}.{:else}4 to 8 GB suits most modpacks. Vanilla runs well on less.{/if}
       {#if sys && s.max_memory_mb !== sys.recommended_max_mb}
         <button class="link" onclick={() => set({ max_memory_mb: sys!.recommended_max_mb, min_memory_mb: Math.min(s.min_memory_mb, sys!.recommended_max_mb) })}>Use recommended</button>
       {/if}
@@ -172,17 +182,17 @@
     <h2 class="title-l">Game</h2>
     <div class="group">
     <Row title="Fixed window size" description="Start the game window at a set size">
-      <input class="switch" type="checkbox" checked={s.resolution !== null} onchange={(e) => set({ resolution: e.currentTarget.checked ? { width: 1280, height: 720 } : null })} />
+      <input class="switch" type="checkbox" aria-label="Fixed window size" checked={s.resolution !== null} onchange={(e) => set({ resolution: e.currentTarget.checked ? { width: 1280, height: 720 } : null })} />
       {#snippet below()}
         {#if s.resolution}
           {@const r = s.resolution}
           <div class="size">
             <label class="field">
-              <input type="number" min="320" max="7680" value={r.width} placeholder=" " onchange={(e) => set({ resolution: { ...r, width: +e.currentTarget.value || r.width } })} />
+              <input type="number" min="320" max="7680" value={r.width} placeholder=" " onchange={(e) => set({ resolution: { ...r, width: clamp(+e.currentTarget.value, 320, 7680, r.width) } })} />
               <span class="float">Width</span>
             </label>
             <label class="field">
-              <input type="number" min="240" max="4320" value={r.height} placeholder=" " onchange={(e) => set({ resolution: { ...r, height: +e.currentTarget.value || r.height } })} />
+              <input type="number" min="240" max="4320" value={r.height} placeholder=" " onchange={(e) => set({ resolution: { ...r, height: clamp(+e.currentTarget.value, 240, 4320, r.height) } })} />
               <span class="float">Height</span>
             </label>
           </div>
@@ -190,7 +200,7 @@
       {/snippet}
     </Row>
     <Row title="Minimize while playing" description="Moves the launcher out of the way once the game starts">
-      <input class="switch" type="checkbox" checked={s.hide_on_launch} onchange={(e) => set({ hide_on_launch: e.currentTarget.checked })} />
+      <input class="switch" type="checkbox" aria-label="Minimize while playing" checked={s.hide_on_launch} onchange={(e) => set({ hide_on_launch: e.currentTarget.checked })} />
     </Row>
     </div>
   </section>
@@ -211,10 +221,10 @@
           <form class="key" onsubmit={saveKey}>
             <label class="field">
               <input type="password" bind:value={cfKey} placeholder=" " autocomplete="off" spellcheck="false" />
-              <span class="float">{app.curseforgeConfigured ? "Replace the saved key" : "API key"}</span>
+              <span class="float">{app.curseforgeCustomKey ? "Replace your saved key" : "API key"}</span>
             </label>
             <button class="btn filled state" type="submit" disabled={!cfKey.trim()}>Save</button>
-            {#if app.curseforgeConfigured}<button class="btn text danger state" type="button" onclick={removeKey}>Remove</button>{/if}
+            {#if app.curseforgeCustomKey}<button class="btn text danger state" type="button" onclick={removeKey}>Remove</button>{/if}
           </form>
         {/snippet}
       </Row>
@@ -226,7 +236,7 @@
       <h2 class="title-l">Horizon</h2>
       <div class="group">
         <Row title="Update automatically" description="Install new signed Horizon builds before you play">
-          <input class="switch" type="checkbox" checked={s.horizon_auto_update} onchange={(e) => set({ horizon_auto_update: e.currentTarget.checked })} />
+          <input class="switch" type="checkbox" aria-label="Update Horizon automatically" checked={s.horizon_auto_update} onchange={(e) => set({ horizon_auto_update: e.currentTarget.checked })} />
         </Row>
         <Row title="Installed build" description={horizonText}>
           <button class="btn tonal state" disabled={horizonBusy} onclick={updateHorizon}>{horizonBusy ? "Checking" : "Check now"}</button>
@@ -239,16 +249,17 @@
     <h2 class="title-l">Downloads and storage</h2>
     <div class="group">
     <Row title="Parallel downloads" description="Lower this on slow or unreliable connections">
-      <span class="title-m count">{s.concurrent_downloads}</span>
+      <span class="title-m count">{dlCount}</span>
       {#snippet below()}
         <input
           class="slider"
           type="range"
           min="1"
           max="64"
-          value={s.concurrent_downloads}
-          style:--pct="{((s.concurrent_downloads - 1) / 63) * 100}%"
-          oninput={(e) => set({ concurrent_downloads: +e.currentTarget.value })}
+          value={dlCount}
+          style:--pct="{((dlCount - 1) / 63) * 100}%"
+          oninput={(e) => (dlDraft = +e.currentTarget.value)}
+          onchange={(e) => { const v = +e.currentTarget.value; dlDraft = null; set({ concurrent_downloads: v }); }}
           aria-label="Parallel downloads"
         />
       {/snippet}
@@ -265,7 +276,7 @@
 
 <style>
   .scroll { height: 100%; overflow-y: auto; }
-  .page { padding: 56px 40px 72px 8px; max-width: 1280px; }
+  .page { padding: 56px 36px 72px 24px; max-width: 1280px; }
   .big { font-size: 56px; }
   .intro { margin: 10px 0 8px; max-width: 54ch; }
   section { padding-top: 36px; }

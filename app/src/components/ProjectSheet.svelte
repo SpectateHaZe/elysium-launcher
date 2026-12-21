@@ -2,10 +2,11 @@
 <script lang="ts">
   import { app } from "../lib/store.svelte";
   import { api, errorText, type ProjectDetails, type ProjectHit, type ProjectVersion } from "../lib/api";
-  import { installProject, pending, key, compactNumber } from "../lib/install.svelte";
+  import { pending, key, compactNumber } from "../lib/install.svelte";
   import { date } from "../lib/format";
+  import { trapFocus } from "../lib/focus";
 
-  let { hit, installed, onclose, onget }: { hit: ProjectHit; installed: boolean; onclose: () => void; onget: (h: ProjectHit) => void } = $props();
+  let { hit, installed, onclose, onget }: { hit: ProjectHit; installed: boolean; onclose: () => void; onget: (h: ProjectHit, versionId?: string | null) => void } = $props();
 
   let details = $state<ProjectDetails | null>(null);
   let versions = $state<ProjectVersion[] | null>(null);
@@ -16,9 +17,15 @@
     details = null;
     versions = null;
     error = null;
-    api.project(h.source, h.id).then((d) => (details = d)).catch((e) => (error = errorText(e)));
+    let live = true;
+    api.project(h.source, h.id)
+      .then((d) => live && (details = d))
+      .catch((e) => live && (error = errorText(e)));
     const instance = h.kind === "modpack" ? null : app.targetId;
-    api.projectVersions(h.source, h.id, h.kind, instance).then((v) => (versions = v.slice(0, 30))).catch(() => (versions = []));
+    api.projectVersions(h.source, h.id, h.kind, instance)
+      .then((v) => live && (versions = v.slice(0, 30)))
+      .catch(() => live && (versions = []));
+    return () => { live = false; };
   });
 
   /** Descriptions come from the internet: show them as plain text, never as markup. */
@@ -53,10 +60,10 @@
   ]);
 </script>
 
-<svelte:window onkeydown={(e) => e.key === "Escape" && onclose()} />
+<svelte:window onkeydown={(e) => { if (e.key === "Escape" && !e.defaultPrevented) { e.preventDefault(); e.stopPropagation(); onclose(); } }} />
 
 <div class="scrim" onclick={onclose} role="presentation"></div>
-<div class="sheet" role="dialog" aria-modal="true" aria-labelledby="project-title">
+<div class="sheet" role="dialog" aria-modal="true" aria-labelledby="project-title" use:trapFocus>
   <header>
     <button class="icon-btn state close" aria-label="Close" onclick={onclose}><span class="icon">close</span></button>
   </header>
@@ -74,10 +81,10 @@
           {:else if installed}
             <span class="btn tonal">Installed</span>
           {:else}
-            <button class="btn filled state" onclick={() => onget(hit)}>{hit.kind === "modpack" ? "Install as new instance" : "Get"}</button>
+            <button class="btn filled state" disabled={hit.kind !== "modpack" && !app.targetId} onclick={() => onget(hit)}>{hit.kind === "modpack" ? "Install as new instance" : "Get"}</button>
           {/if}
           {#if details?.website}
-            <button class="btn text state" onclick={() => api.openUrl(details!.website!)}>Open website</button>
+            <button class="btn text state" onclick={() => api.openUrl(details!.website!).catch((e) => app.toast(errorText(e)))}>Open website</button>
           {/if}
         </div>
       </div>
@@ -126,7 +133,7 @@
                 <span class="title-m">{v.version_number}</span>
                 <span class="body-s muted">{v.release_type === "release" ? "" : `${v.release_type[0]!.toUpperCase()}${v.release_type.slice(1)}, `}{date(v.published)}, {v.game_versions.slice(0, 3).join(", ")}</span>
               </div>
-              <button class="btn text state" disabled={busy} onclick={() => installProject(hit, v.id)}>Install</button>
+              <button class="btn text state" disabled={busy || (hit.kind !== "modpack" && !app.targetId)} onclick={() => onget(hit, v.id)}>Install</button>
             </li>
           {/each}
         </ul>

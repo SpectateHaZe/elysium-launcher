@@ -4,6 +4,7 @@
   import { api, errorText, LOADER_NAMES, type Foreign } from "../lib/api";
   import { open as openDialog } from "@tauri-apps/plugin-dialog";
   import { finishPackImport, importPackFile } from "../lib/install.svelte";
+  import { trapFocus } from "../lib/focus";
   import type { PackImport } from "../lib/api";
 
   const SOURCE_NAMES = { prism: "Prism Launcher", multimc: "MultiMC", curseforge: "CurseForge", official: "Minecraft Launcher" } as const;
@@ -82,9 +83,8 @@
   }
 </script>
 
-<svelte:window onkeydown={(e) => e.key === "Escape" && (app.dialog = null)} />
-<div class="scrim" role="presentation" onclick={() => (app.dialog = null)}></div>
-<div class="dialog" role="dialog" aria-modal="true" aria-labelledby="import-title">
+<div class="scrim" role="presentation" onclick={() => !busy && (app.dialog = null)}></div>
+<div class="dialog" role="dialog" aria-modal="true" aria-labelledby="import-title" use:trapFocus>
   <h2 class="headline" id="import-title">Import instances</h2>
   <p class="body-s muted">Have a CurseForge export or a .mrpack? Choose Modpack file.</p>
   <p class="body-m muted">
@@ -122,11 +122,11 @@
 
   <form class="group join" onsubmit={(e) => { e.preventDefault(); void join(); }}>
     <span class="info">
-      <span class="title-m">Join a friend's pack</span>
-      <span class="body-s muted">Paste their share code. You'll get their changes each time you play.</span>
+      <span class="title-m">Join a friend's pack or Co-op build</span>
+      <span class="body-s muted">Paste a Play-together or Co-op builder code. Co-op codes let you add/remove mods and edit configs live.</span>
     </span>
     <span class="row">
-      <input class="code" bind:value={code} placeholder="Share code" spellcheck="false" autocomplete="off" />
+      <input class="code" bind:value={code} placeholder="Share or Co-op code" spellcheck="false" autocomplete="off" />
       <button class="btn tonal state" type="submit" disabled={!code.trim().startsWith("elysium-")}>Join</button>
     </span>
   </form>
