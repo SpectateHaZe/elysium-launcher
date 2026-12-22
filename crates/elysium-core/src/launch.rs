@@ -154,7 +154,11 @@ pub fn build_command_with_quick_play(
     }
 
     let mut args: Vec<String> = jvm;
-    args.extend(version_jvm.iter().map(|a| substitute(a, &vars)));
+    args.extend(
+        version_jvm
+            .iter()
+            .map(|a| ignore_client_jar(substitute(a, &vars), version.jar_version())),
+    );
     args.push(version.main_class.clone());
     args.extend(game.iter().map(|a| substitute(a, &vars)));
 
@@ -165,6 +169,23 @@ pub fn build_command_with_quick_play(
         env: Vec::new(),
         stdin: None,
     }
+}
+
+/// Adds the client jar to Forge/NeoForge's `-DignoreList`.
+///
+/// The list names `${version_name}.jar` because the vanilla launcher copies the client jar
+/// under the loader's id. We put the parent version's jar (e.g. `1.21.1.jar`) on the
+/// classpath, and unless it is ignored too it loads as a second Minecraft module, which
+/// can stop the game from starting.
+fn ignore_client_jar(mut arg: String, jar_version: &str) -> String {
+    if let Some(list) = arg.strip_prefix("-DignoreList=") {
+        let jar = format!("{jar_version}.jar");
+        if !list.split(',').any(|entry| entry == jar) {
+            arg.push(',');
+            arg.push_str(&jar);
+        }
+    }
+    arg
 }
 
 /// JVM arguments the vanilla launcher adds for versions without `arguments.jvm`.
@@ -358,6 +379,20 @@ mod tests {
             substitute("x${a}y${bb}${unknown}${", &vars),
             "x1y2${unknown}${"
         );
+    }
+
+    #[test]
+    fn client_jar_is_in_ignore_list() {
+        let ignore = |arg: &str| ignore_client_jar(arg.to_owned(), "1.21.1");
+        assert_eq!(
+            ignore("-DignoreList=client-extra,neoforge-21.1.268.jar"),
+            "-DignoreList=client-extra,neoforge-21.1.268.jar,1.21.1.jar"
+        );
+        assert_eq!(
+            ignore("-DignoreList=client-extra,1.21.1.jar"),
+            "-DignoreList=client-extra,1.21.1.jar"
+        );
+        assert_eq!(ignore("-Dother=1"), "-Dother=1");
     }
 
     #[test]
