@@ -52,6 +52,14 @@ pub enum Error {
     Cancelled,
 }
 
+impl Error {
+    /// Whether the connection (or the server at the other end) failed, so trying again
+    /// later can work.
+    pub fn is_connection(&self) -> bool {
+        matches!(self, Self::Http(e) if crate::http::is_transient(e))
+    }
+}
+
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// Adds path context to `std::io::Error`s.

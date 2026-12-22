@@ -104,6 +104,14 @@ pub fn finish<T: Serialize>(state: &Mutex<JobState>, result: elysium_core::Resul
         Err(elysium_core::Error::Cancelled) => JobState::Failed {
             message: "Cancelled".into(),
         },
+        Err(e) if e.is_connection() => {
+            tracing::warn!("a download gave up: {e}");
+            JobState::Failed {
+                message: "The internet connection or the download server stopped responding. \
+                          Try again and it will continue with what's left."
+                    .into(),
+            }
+        }
         Err(e) => JobState::Failed {
             message: e.to_string(),
         },

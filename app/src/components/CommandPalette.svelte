@@ -34,6 +34,16 @@
         },
       });
       if (inst.loader !== "horizon") {
+        if (!app.serverId || app.serverId === inst.id) {
+          out.push({
+            id: `server:${inst.id}`,
+            label: app.serverId ? "Server console" : "Launch server",
+            detail: inst.name,
+            icon: "dns",
+            keywords: `host multiplayer dedicated ${inst.name}`,
+            run: () => (app.dialog = { server: inst.id }),
+          });
+        }
         out.push({
           id: `mods:${inst.id}`,
           label: `Mods: ${inst.name}`,

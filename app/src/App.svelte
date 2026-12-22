@@ -27,6 +27,7 @@
   import UpdateBanner from "./components/UpdateBanner.svelte";
   import Onboarding from "./components/Onboarding.svelte";
   import ImportDialog from "./components/ImportDialog.svelte";
+  import ServerDialog from "./components/ServerDialog.svelte";
   import CoopDialog from "./components/CoopDialog.svelte";
   import { updater } from "./lib/updater.svelte";
   import ContextMenu from "./components/ContextMenu.svelte";
@@ -338,6 +339,8 @@
     <NewInstanceDialog />
   {:else if app.dialog === "import"}
     <ImportDialog />
+  {:else if app.dialog && typeof app.dialog === "object" && "server" in app.dialog}
+    <ServerDialog initial={app.dialog.server} />
   {:else if coopInst !== undefined}
     <CoopDialog inst={coopInst} />
   {:else if app.dialog === "msa"}

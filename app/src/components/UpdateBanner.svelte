@@ -1,8 +1,9 @@
 <script lang="ts">
+  import { app } from "../lib/store.svelte";
   import { updater } from "../lib/updater.svelte";
 </script>
 
-{#if updater.available}
+{#if updater.available && !app.serverId}
   <div class="banner" role="status">
     <span class="icon">system_update_alt</span>
     <div class="text">

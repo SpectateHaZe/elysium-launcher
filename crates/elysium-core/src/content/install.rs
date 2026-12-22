@@ -1358,14 +1358,9 @@ fn is_temp_download(path: &Path) -> bool {
 }
 
 fn is_transient_lock(err: &std::io::Error) -> bool {
-    if err.kind() == std::io::ErrorKind::PermissionDenied {
-        return true;
-    }
-    #[cfg(windows)]
-    if matches!(err.raw_os_error(), Some(32 | 33)) {
-        return true;
-    }
-    false
+    // 32 and 33 are Windows' sharing and lock violations.
+    err.kind() == std::io::ErrorKind::PermissionDenied
+        || (cfg!(windows) && matches!(err.raw_os_error(), Some(32 | 33)))
 }
 
 /// Searches local folders (other instances, Downloads, foreign launchers) for an already

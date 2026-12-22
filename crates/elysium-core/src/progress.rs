@@ -1,5 +1,5 @@
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::error::{Error, Result};
 
@@ -12,6 +12,17 @@ pub struct Progress {
     done: AtomicU64,
     total: AtomicU64,
     cancelled: AtomicBool,
+    /// Downloads waiting for the connection to come back.
+    waiting: AtomicUsize,
+}
+
+/// Shows that a download is waiting for the connection, until dropped.
+pub struct Waiting<'a>(&'a Progress);
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.waiting.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl Progress {
@@ -34,7 +45,15 @@ impl Progress {
         self.done.fetch_add(n, Ordering::Relaxed);
     }
 
+    pub fn waiting(&self) -> Waiting<'_> {
+        self.waiting.fetch_add(1, Ordering::Relaxed);
+        Waiting(self)
+    }
+
     pub fn stage(&self) -> String {
+        if self.waiting.load(Ordering::Relaxed) > 0 {
+            return "Connection dropped, reconnecting".into();
+        }
         self.stage.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 

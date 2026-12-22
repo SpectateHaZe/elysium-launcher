@@ -87,7 +87,8 @@ class AppState {
   manifest = $state<VersionManifest | null>(null);
   manifestError = $state<string | null>(null);
   snack = $state<Snack | null>(null);
-  dialog = $state<"new-instance" | "quit" | "msa" | "import" | "coop" | { coop: string } | { delete: string } | { duplicate: string } | { removeContent: RemoveRequest } | null>(null);
+  serverId = $state<string | null>(null);
+  dialog = $state<{ server: string } | "new-instance" | "quit" | "msa" | "import" | "coop" | { coop: string } | { delete: string } | { duplicate: string } | { removeContent: RemoveRequest } | null>(null);
   paletteOpen = $state(false);
   sheetOpen = $state(false);
   /** The open section of Settings, kept while moving around the app. */
@@ -165,6 +166,22 @@ class AppState {
         this.toast(`${e.actor} ${verb} ${e.detail ?? e.path}`);
       }
     });
+    await listen<string | null>("server-active", (ev) => {
+      this.serverId = ev.payload;
+      if (!ev.payload && !(typeof this.dialog === "object" && this.dialog && "server" in this.dialog)) {
+        void api.serverStatus().then(s => this.toast(s.error ?? "Server stopped"));
+      }
+    });
+    await listen<number>("server-ready", (ev) => {
+      this.toast("Server ready at 127.0.0.1:" + ev.payload);
+    });
+    await listen<string>("server-close", (ev) => {
+      this.dialog = { server: ev.payload };
+      this.toast("Stop the server before quitting so Minecraft can save your world.");
+    });
+    void api.serverStatus().then(s => {
+      this.serverId = s.phase && s.phase !== "stopped" ? s.id : null;
+    }).catch(() => {});
     await listen("confirm-quit", () => (this.dialog = "quit"));
     void this.loadVersions();
     void this.pollSessions();
@@ -316,6 +333,7 @@ class AppState {
         : { label: "Play", icon: "play_arrow", run: () => void this.play(i.id) },
       { label: "Instance settings", icon: "tune", run: () => { this.select(i.id); this.sheetOpen = true; } },
       ...(i.loader === "horizon" ? [] : [
+        { label: this.serverId ? "Server console" : "Launch server", icon: "dns", run: () => (this.dialog = { server: this.serverId ?? i.id }) },
         { label: "Mods and configs", icon: "extension", run: () => (this.route = { name: "content", id: i.id }) },
         { label: i.coop_host || i.coop_guest ? "Co-op session" : "Co-op building", icon: "groups", run: () => (this.dialog = { coop: i.id }) },
       ]),

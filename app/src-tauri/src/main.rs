@@ -6,7 +6,9 @@
 mod commands;
 mod jobs;
 mod presence;
+mod server;
 mod sessions;
+mod watch;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -68,6 +70,9 @@ fn set_taskbar_icon(hwnd: *mut std::ffi::c_void) {
 
 #[tauri::command]
 fn quit(app: tauri::AppHandle) {
+    if app.state::<AppState>().host().active().is_some() {
+        return;
+    }
     QUIT_CONFIRMED.store(true, Ordering::SeqCst);
     app.exit(0);
 }
@@ -87,14 +92,15 @@ fn init_state() -> Result<AppState, String> {
     Ok(AppState {
         http: Http::new().map_err(|e| e.to_string())?,
         instances: InstanceManager::new(paths.instances_dir()),
+        presence: crate::presence::Presence::new(settings.discord_presence),
         settings: Mutex::new(settings),
         accounts: Mutex::new(accounts),
+        server: Mutex::default(),
         sessions: Mutex::default(),
         secrets: elysium_core::secrets::SecretStore::new(),
         tokens: Mutex::default(),
         jobs: crate::jobs::Jobs::default(),
         msa: Mutex::default(),
-        presence: crate::presence::Presence::default(),
         coop_hub: Arc::new(elysium_core::sync::CoopHub::new()),
         paths,
     })
@@ -136,6 +142,7 @@ fn main() {
             std::fs::create_dir_all(&backgrounds)?;
             app.asset_protocol_scope()
                 .allow_directory(&backgrounds, false)?;
+            watch::start(app.handle().clone());
             // Keep serving packs shared or co-op hosted in an earlier session.
             let state = app.state::<AppState>();
             let mut coop_rx = state.coop_hub.subscribe();
@@ -172,6 +179,11 @@ fn main() {
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let state = window.state::<AppState>();
+                if let Some(id) = state.host().active() {
+                    api.prevent_close();
+                    let _ = window.emit("server-close", id);
+                    return;
+                }
                 if !QUIT_CONFIRMED.load(Ordering::SeqCst) && commands::any_active(&state) {
                     api.prevent_close();
                     let _ = window.emit("confirm-quit", ());
@@ -180,6 +192,12 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             quit,
+            server::server_settings,
+            server::server_plan,
+            server::server_start,
+            server::server_status,
+            server::server_folder,
+            server::server_input,
             commands::bootstrap,
             commands::instances,
             commands::versions,

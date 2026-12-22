@@ -63,6 +63,8 @@ struct Parsed {
     requires: Vec<String>,
     /// A Fabric mod: on Forge it runs through Connector, which has its own rules.
     fabric: bool,
+    client_only: bool,
+    server_requires: Vec<String>,
 }
 
 /// Loaders treat `fabric-api` and `fabric_api` alike once translated.
@@ -89,11 +91,17 @@ fn parse_toml(src: &str, out: &mut Parsed) {
     struct Dep {
         id: Option<String>,
         optional: bool,
+        side: String,
     }
     fn flush(dep: &mut Dep, out: &mut Parsed) {
         let dep = std::mem::take(dep);
         if let Some(id) = dep.id.filter(|_| !dep.optional) {
-            out.requires.push(id);
+            if !dep.side.eq_ignore_ascii_case("CLIENT") {
+                out.server_requires.push(id.clone());
+            }
+            if !dep.side.eq_ignore_ascii_case("SERVER") {
+                out.requires.push(id);
+            }
         }
     }
     let mut section = String::new();
@@ -104,6 +112,13 @@ fn parse_toml(src: &str, out: &mut Parsed) {
             flush(&mut dep, out);
             section = t.to_owned();
             continue;
+        }
+        if section.is_empty()
+            && t.split_once('=').is_some_and(|(k, v)| {
+                k.trim() == "clientSideOnly" && v.split('#').next().unwrap_or("").trim() == "true"
+            })
+        {
+            out.client_only = true;
         }
         let Some(c) = RE_KEY.captures(line) else {
             continue;
@@ -118,7 +133,7 @@ fn parse_toml(src: &str, out: &mut Parsed) {
                 "modId" => dep.id = Some(norm(&value)),
                 "type" if !value.eq_ignore_ascii_case("required") => dep.optional = true,
                 "mandatory" if value == "false" => dep.optional = true,
-                "side" if value.eq_ignore_ascii_case("SERVER") => dep.optional = true,
+                "side" => dep.side = value,
                 _ => {}
             }
         }
@@ -128,6 +143,7 @@ fn parse_toml(src: &str, out: &mut Parsed) {
 
 fn parse_fabric(v: &Value, out: &mut Parsed) {
     out.fabric = true;
+    out.client_only = v["environment"] == "client" || v["side"] == "client";
     out.ids.extend(v["id"].as_str().map(norm));
     if let Some(list) = v["provides"].as_array() {
         out.provides
@@ -140,6 +156,7 @@ fn parse_fabric(v: &Value, out: &mut Parsed) {
 
 fn parse_quilt(v: &Value, out: &mut Parsed) {
     out.fabric = true;
+    out.client_only = v["minecraft"]["environment"] == "client";
     let q = &v["quilt_loader"];
     let id = |v: &Value| v.as_str().or_else(|| v["id"].as_str()).map(norm);
     out.ids.extend(q["id"].as_str().map(norm));
@@ -176,6 +193,9 @@ fn parse<R: Read + Seek>(reader: R, loader: ModLoader, depth: u8) -> Parsed {
         parse_quilt(&v, &mut out);
     } else if let Some(v) = text(&mut zip, "fabric.mod.json").and_then(json) {
         parse_fabric(&v, &mut out);
+    }
+    if out.fabric {
+        out.server_requires.clone_from(&out.requires);
     }
     out.ids.retain(|i| !i.is_empty() && !i.contains("${"));
     out.provides.extend(out.ids.iter().cloned());
@@ -232,6 +252,28 @@ fn parsed(path: &Path, loader: ModLoader) -> Parsed {
         .get_or_insert_default()
         .insert(path.to_owned(), (key, p.clone()));
     p
+}
+
+/// Server metadata comes from the loader-specific descriptor, never a filename substring.
+pub(crate) struct ServerMod {
+    pub ids: Vec<String>,
+    pub client_only: bool,
+    pub requires: Vec<String>,
+    pub provides: HashSet<String>,
+}
+
+pub(crate) fn server_mod(path: &Path, loader: ModLoader) -> ServerMod {
+    let p = parsed(path, loader);
+    ServerMod {
+        ids: p.ids,
+        client_only: p.client_only,
+        provides: p.provides,
+        requires: p
+            .server_requires
+            .into_iter()
+            .filter(|i| !BUILT_IN.contains(&i.as_str()))
+            .collect(),
+    }
 }
 
 /// Checks every mod in the instance against the others.

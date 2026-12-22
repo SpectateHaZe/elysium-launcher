@@ -505,7 +505,45 @@ export interface SystemInfo {
   discord_available: boolean;
 }
 
+export interface ServerSettings {
+  port: number;
+  memory: number;
+  players: number;
+  distance: number;
+  difficulty: string;
+  mode: string;
+  seed: string;
+  motd: string;
+  network: boolean;
+  pvp: boolean;
+  whitelist: boolean;
+  eula: boolean;
+  overrides: Record<string, boolean>;
+}
+
+export interface ServerPlan {
+  mods: { name: string; reason: string }[];
+  offline: boolean;
+}
+
+export interface ServerStatus {
+  id: string;
+  phase: "" | "preparing" | "starting" | "ready" | "stopping" | "stopped";
+  stage: string;
+  port: number;
+  network: boolean;
+  lan: string | null;
+  log: string[];
+  error: string | null;
+}
+
 export const api = {
+  serverSettings: (id: string) => invoke<[ServerSettings, boolean]>("server_settings", { id }),
+  serverPlan: (id: string) => invoke<[string, ServerPlan]>("server_plan", { id }),
+  serverStart: (token: string, settings: ServerSettings) => invoke<void>("server_start", { token, settings }),
+  serverStatus: () => invoke<ServerStatus>("server_status"),
+  serverInput: (line: string) => invoke<void>("server_input", { line }),
+  serverFolder: (id: string) => invoke<void>("server_folder", { id }),
   bootstrap: () => invoke<Bootstrap>("bootstrap"),
   instances: () => invoke<Instance[]>("instances"),
   versions: () => invoke<VersionManifest>("versions"),

@@ -255,7 +255,7 @@ pub async fn ensure_installed(
     }
 }
 
-fn installer_url(loader: ModLoader, mc: &str, lv: &str) -> String {
+pub(crate) fn installer_url(loader: ModLoader, mc: &str, lv: &str) -> String {
     match loader {
         ModLoader::NeoForge if mc == "1.20.1" => {
             format!("{NEOFORGE_LEGACY_MAVEN}/{mc}-{lv}/forge-{mc}-{lv}-installer.jar")

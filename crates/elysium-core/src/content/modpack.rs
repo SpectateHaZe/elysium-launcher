@@ -16,6 +16,7 @@ use crate::http::{DownloadTask, Verify};
 use crate::instance::{Instance, InstanceManager, ModLoader, PackOrigin};
 use crate::java::safe_join;
 use crate::progress::Progress;
+use crate::resume;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -214,6 +215,7 @@ impl ContentService {
                 });
             }
             progress.set_stage(format!("Downloading {}", index.name), 0);
+            resume::reuse(instances, &tasks);
             self.http_client()
                 .download_all(tasks, concurrency, Verify::Hash, Arc::clone(&progress))
                 .await?;
@@ -255,9 +257,10 @@ impl ContentService {
         .await;
         if let Err(e) = result {
             // Don't leave a half-installed instance behind.
-            let _ = instances.delete(&instance.id);
+            resume::discard(instances, &instance, &e);
             return Err(e);
         }
+        resume::clear(instances);
         Ok(PackImport {
             instance_id: instance.id,
             manual: Vec::new(),
@@ -420,9 +423,16 @@ impl ContentService {
                     if returned.contains(&fid) {
                         continue;
                     }
-                    if pid > 0
-                        && let Ok(single) = cf.file(pid, fid).await
-                    {
+                    let single = match pid {
+                        0 => None,
+                        _ => match cf.file(pid, fid).await {
+                            Ok(f) => Some(f),
+                            // Not the same as CurseForge not having the file.
+                            Err(e) if e.is_connection() => return Err(e),
+                            Err(_) => None,
+                        },
+                    };
+                    if let Some(single) = single {
                         returned.insert(single.id);
                         files.push(single);
                     } else {
@@ -683,6 +693,7 @@ impl ContentService {
                 entries.push(e);
             }
             progress.set_stage(format!("Downloading {name}"), 0);
+            resume::reuse(instances, &tasks);
             self.http_client()
                 .download_all(tasks, concurrency, Verify::Hash, Arc::clone(&progress))
                 .await?;
@@ -695,12 +706,15 @@ impl ContentService {
         }
         .await;
         match result {
-            Ok(manual) => Ok(PackImport {
-                instance_id: instance.id,
-                manual,
-            }),
+            Ok(manual) => {
+                resume::clear(instances);
+                Ok(PackImport {
+                    instance_id: instance.id,
+                    manual,
+                })
+            }
             Err(e) => {
-                let _ = instances.delete(&instance.id);
+                resume::discard(instances, &instance, &e);
                 Err(e)
             }
         }

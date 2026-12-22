@@ -9,7 +9,7 @@ use super::{
     ContentKind, Dependency, FileRef, ProjectDetails, ProjectHit, ProjectVersion, SearchPage,
     SearchQuery, SortOrder, Source,
 };
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::http::Http;
 use crate::instance::ModLoader;
 
@@ -189,26 +189,13 @@ impl Modrinth {
         path: &str,
         query: &[(&str, String)],
     ) -> Result<T> {
-        let resp = self
-            .http
-            .client()
-            .get(format!("{}{path}", self.base))
-            .query(query)
-            .send()
-            .await?;
-        let resp = resp.error_for_status()?;
-        resp.json().await.map_err(Error::from)
+        let req = self.http.client().get(format!("{}{path}", self.base));
+        self.http.json(req.query(query)).await
     }
 
     async fn post<T: serde::de::DeserializeOwned>(&self, path: &str, body: &Value) -> Result<T> {
-        let resp = self
-            .http
-            .client()
-            .post(format!("{}{path}", self.base))
-            .json(body)
-            .send()
-            .await?;
-        resp.error_for_status()?.json().await.map_err(Error::from)
+        let req = self.http.client().post(format!("{}{path}", self.base));
+        self.http.json(req.json(body)).await
     }
 
     pub async fn search(&self, q: &SearchQuery) -> Result<SearchPage> {
@@ -379,6 +366,33 @@ impl Modrinth {
             )
             .await?;
         Ok(raw.into_iter().map(|(k, v)| (k, v.into())).collect())
+    }
+
+    /// File hashes include manual and CurseForge installs. Optional server support
+    /// is deliberately kept: those mods can still provide server features.
+    pub(crate) async fn client_only(&self, hashes: &[String]) -> Result<Vec<String>> {
+        let mut excluded = Vec::new();
+        for batch in hashes.chunks(100) {
+            let versions = self.versions_by_hash(batch).await?;
+            let ids: Vec<_> = versions.values().map(|v| &v.project_id).collect();
+            if ids.is_empty() {
+                continue;
+            }
+            let projects: Vec<Value> = self
+                .get("/projects", &[("ids", json!(ids).to_string())])
+                .await?;
+            for project in projects {
+                if project["server_side"] == "unsupported" {
+                    excluded.extend(
+                        versions
+                            .iter()
+                            .filter(|(_, v)| project["id"] == v.project_id)
+                            .map(|(h, _)| h.clone()),
+                    );
+                }
+            }
+        }
+        Ok(excluded)
     }
 
     /// Newest compatible version for each file hash (only hashes that have one).

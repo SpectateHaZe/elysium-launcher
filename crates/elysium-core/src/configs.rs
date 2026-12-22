@@ -94,7 +94,7 @@ pub fn exists(instance: &Instance, rel: &str) -> bool {
 }
 
 /// Checks that no existing ancestor or target component inside `game_dir` is a symlink.
-fn resolve_safe(game_dir: &Path, rel: &str) -> Result<PathBuf> {
+pub(crate) fn resolve_safe(game_dir: &Path, rel: &str) -> Result<PathBuf> {
     let dest = safe_join(game_dir, rel)?;
     let canon_root = std::fs::canonicalize(game_dir).unwrap_or_else(|_| game_dir.to_owned());
     let mut cur = game_dir.to_owned();

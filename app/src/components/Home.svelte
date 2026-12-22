@@ -468,6 +468,11 @@
           {/each}
         </dl>
         <div class="tools">
+          {#if inst.loader !== "horizon" || app.serverId}
+            <button class="btn text state" onclick={() => (app.dialog = { server: app.serverId ?? inst.id })}>
+              <span class="icon">dns</span>{app.serverId ? "Server console" : "Launch server"}
+            </button>
+          {/if}
           <button class="icon-btn state" title={inst.pinned ? "Unpin instance" : "Pin instance"} aria-label={inst.pinned ? "Unpin instance" : "Pin instance"} onclick={() => app.togglePin(inst)}>
             <span class="icon" class:filled={inst.pinned}>keep</span>
           </button>
@@ -767,6 +772,10 @@
   .foot { display: flex; align-items: center; justify-content: space-between; gap: 16px 24px; padding: 14px 24px 14px 44px; border-top: 1px solid var(--separator); }
   .tools { display: flex; gap: 2px; flex: none; }
   .stats { margin: 0; display: flex; flex-wrap: wrap; gap: 10px 36px; min-width: 0; }
+  @media (max-width: 1100px) {
+    .foot { padding-inline: 26px 16px; column-gap: 12px; }
+    .stats { column-gap: 18px; }
+  }
   .stats div { display: flex; flex-direction: column; }
   .stats dt { font-size: 13px; line-height: 18px; color: var(--label-2); }
   .stats dd { margin: 0; font-size: 17px; line-height: 22px; font-weight: 650; letter-spacing: -0.012em; font-variant-numeric: tabular-nums; }

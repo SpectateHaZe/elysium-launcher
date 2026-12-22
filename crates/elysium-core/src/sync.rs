@@ -573,7 +573,7 @@ pub fn fast_fingerprint(instance: &Instance) -> String {
 pub struct HashCache(Mutex<HashMap<PathBuf, (u64, SystemTime, String)>>);
 
 impl HashCache {
-    fn sha1(&self, path: &Path, meta: &std::fs::Metadata) -> Result<String> {
+    pub(crate) fn sha1(&self, path: &Path, meta: &std::fs::Metadata) -> Result<String> {
         let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
         if let Some((len, time, hash)) = self.0.lock().unwrap_or_else(|e| e.into_inner()).get(path)
             && *len == meta.len()
@@ -896,7 +896,7 @@ fn is_public(ip: IpAddr) -> bool {
 }
 
 /// The address this PC uses on its local network.
-fn local_ip() -> Option<IpAddr> {
+pub fn local_ip() -> Option<IpAddr> {
     // Connecting a UDP socket sends nothing; it only picks the outgoing interface.
     let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
     socket.connect("192.0.2.1:80").ok()?;
@@ -1764,6 +1764,24 @@ async fn fetch(code: &ShareCode) -> Result<(String, SyncManifest)> {
     )))
 }
 
+/// [`fetch`], asking a few more times while joining, when a blip would lose the install.
+async fn fetch_with(
+    http: &Http,
+    code: &ShareCode,
+    progress: &Progress,
+) -> Result<(String, SyncManifest)> {
+    let mut tries = if http.is_patient() { 4 } else { 1 };
+    loop {
+        tries -= 1;
+        progress.check()?;
+        match fetch(code).await {
+            Err(e) if tries > 0 => tracing::info!("asking for the pack again: {e}"),
+            r => return r,
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
 /// Creates an instance that follows a shared pack (or joins a Co-op build), then syncs it.
 pub async fn join(
     http: &Http,
@@ -1791,7 +1809,7 @@ pub async fn join_with_actor(
         "sync"
     };
     progress.set_stage(format!("Connecting to {}", code.name), 0);
-    let (_, manifest) = fetch(&code).await?;
+    let (_, manifest) = fetch_with(http, &code, &progress).await?;
     let instance = instances.create_with(
         &manifest.name,
         &manifest.game_version,
@@ -1815,9 +1833,10 @@ pub async fn join_with_actor(
         },
     )?;
     if let Err(e) = sync(http, instances, &instance.id, concurrency, progress).await {
-        let _ = instances.delete(&instance.id);
+        crate::resume::discard(instances, &instance, &e);
         return Err(e);
     }
+    crate::resume::clear(instances);
     Ok(instance.id)
 }
 
@@ -1874,7 +1893,7 @@ async fn sync_once(
         return Ok(SyncReport::default());
     };
     progress.set_stage(format!("Checking {} for changes", code.name), 0);
-    let (addr, manifest) = fetch(&code).await?;
+    let (addr, manifest) = fetch_with(http, &code, &progress).await?;
     // Try the address that worked first next time.
     code.addrs.retain(|a| *a != addr);
     code.addrs.insert(0, addr.clone());
@@ -1924,8 +1943,10 @@ async fn sync_once(
     }
     let updated = public_tasks.len() + direct_tasks.len();
     progress.set_stage(format!("Syncing {}", code.name), 0);
+    crate::resume::reuse(instances, &direct_tasks);
     if !public_tasks.is_empty() {
         let cdn: Vec<DownloadTask> = public_tasks.iter().map(|(t, _)| t.clone()).collect();
+        crate::resume::reuse(instances, &cdn);
         if let Err(e) = http
             .download_all(cdn, concurrency, Verify::Hash, Arc::clone(&progress))
             .await

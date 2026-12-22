@@ -258,17 +258,17 @@ impl CurseForge {
         &self,
         req: reqwest::RequestBuilder,
     ) -> Result<T> {
-        let resp = req
+        let req = req
             .header("x-api-key", &self.key)
-            .header("accept", "application/json")
-            .send()
-            .await?;
-        if resp.status().as_u16() == 403 || resp.status().as_u16() == 401 {
-            return Err(Error::Invalid(
-                "CurseForge rejected the API key; check it in Settings".into(),
-            ));
+            .header("accept", "application/json");
+        match self.http.json(req).await {
+            Err(Error::Http(e)) if e.status().is_some_and(|s| matches!(s.as_u16(), 401 | 403)) => {
+                Err(Error::Invalid(
+                    "CurseForge rejected the API key; check it in Settings".into(),
+                ))
+            }
+            r => r,
         }
-        resp.error_for_status()?.json().await.map_err(Error::from)
     }
 
     pub async fn search(&self, q: &SearchQuery) -> Result<SearchPage> {

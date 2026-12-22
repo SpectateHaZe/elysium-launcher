@@ -3,19 +3,23 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::{StreamExt, TryStreamExt};
 use serde::de::DeserializeOwned;
 use sha1::{Digest, Sha1};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
 use crate::error::{Error, IoContext, Result};
 use crate::fsutil::hex;
 use crate::progress::Progress;
 
 const USER_AGENT: &str = concat!("ElysiumLauncher/", env!("CARGO_PKG_VERSION"));
-const RETRIES: u32 = 3;
+/// Tries for a quick lookup, where failing soon lets the caller use what it has offline.
+const QUICK_TRIES: u32 = 3;
+/// How long the connection may be gone before a download gives up. Any data received
+/// starts this over.
+const PATIENCE: Duration = Duration::from_secs(120);
 static PART_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// A file to download and where to put it.
@@ -63,6 +67,77 @@ pub enum Verify {
 #[derive(Debug, Clone)]
 pub struct Http {
     client: reqwest::Client,
+    patient: bool,
+}
+
+/// Decides whether to try again after a dropped connection.
+struct Retry {
+    patient: bool,
+    attempt: u32,
+    since: Instant,
+}
+
+impl Retry {
+    fn new(patient: bool) -> Self {
+        Self {
+            patient,
+            attempt: 0,
+            since: Instant::now(),
+        }
+    }
+
+    /// Data arrived, so the connection works again.
+    fn reset(&mut self) {
+        self.attempt = 0;
+        self.since = Instant::now();
+    }
+
+    /// Waits before the next try, or hands `e` back when it's time to give up.
+    async fn wait(&mut self, e: Error, progress: Option<&Progress>) -> Result<()> {
+        self.attempt += 1;
+        let give_up = if self.patient {
+            self.since.elapsed() >= PATIENCE
+        } else {
+            self.attempt >= QUICK_TRIES
+        };
+        if give_up || !e.is_connection() {
+            return Err(e);
+        }
+        tracing::warn!(attempt = self.attempt, "connection problem, retrying: {e}");
+        // A single blip is over before anyone could read a message about it.
+        let _note = progress.filter(|_| self.attempt > 1).map(Progress::waiting);
+        let until = Instant::now() + backoff(self.attempt);
+        while let Some(left) = until.checked_duration_since(Instant::now()) {
+            if let Some(p) = progress {
+                p.check()?;
+            }
+            tokio::time::sleep(left.min(Duration::from_millis(200))).await;
+        }
+        Ok(())
+    }
+}
+
+/// A file being downloaded, kept between tries so the next one can continue it.
+struct Part {
+    file: tokio::fs::File,
+    path: PathBuf,
+    hasher: Sha1,
+    written: u64,
+    /// Where the redirects led. CurseForge's front server answers 404 when asked for part
+    /// of a file, so the rest has to come from the server that sent the first part.
+    source: Option<reqwest::Url>,
+}
+
+impl Part {
+    async fn restart(&mut self) -> Result<()> {
+        self.file.flush().await.at(&self.path)?;
+        self.file.set_len(0).await.at(&self.path)?;
+        self.file.rewind().await.at(&self.path)?;
+        self.hasher = Sha1::new();
+        self.written = 0;
+        self.source = None;
+        Ok(())
+    }
 }
 
 impl Http {
@@ -70,9 +145,26 @@ impl Http {
         let client = reqwest::Client::builder()
             .user_agent(USER_AGENT)
             .connect_timeout(Duration::from_secs(15))
-            .read_timeout(Duration::from_secs(60))
+            // A dropped connection often just goes silent; notice that reasonably soon.
+            .read_timeout(Duration::from_secs(30))
             .build()?;
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            patient: false,
+        })
+    }
+
+    /// The same client, but lookups also wait out a dropped connection, the way file
+    /// downloads always do. For installs, where giving up throws work away.
+    pub fn patient(&self) -> Self {
+        Self {
+            patient: true,
+            ..self.clone()
+        }
+    }
+
+    pub fn is_patient(&self) -> bool {
+        self.patient
     }
 
     pub fn client(&self) -> &reqwest::Client {
@@ -88,118 +180,165 @@ impl Http {
     }
 
     pub async fn get_bytes(&self, url: &str) -> Result<bytes::Bytes> {
-        let mut attempt = 0;
+        self.request(self.client.get(url)).await
+    }
+
+    /// Sends a request that is safe to repeat and parses the JSON reply.
+    pub async fn json<T: DeserializeOwned>(&self, req: reqwest::RequestBuilder) -> Result<T> {
+        let bytes = self.request(req).await?;
+        serde_json::from_slice(&bytes).map_err(|source| Error::Json {
+            context: "the server's reply".into(),
+            source,
+        })
+    }
+
+    async fn request(&self, req: reqwest::RequestBuilder) -> Result<bytes::Bytes> {
+        let mut retry = Retry::new(self.patient);
         loop {
-            let result = async {
-                let resp = self.client.get(url).send().await?.error_for_status()?;
-                resp.bytes().await
-            }
-            .await;
+            let Some(again) = req.try_clone() else {
+                return Err(Error::Invalid("this request can't be repeated".into()));
+            };
+            let result = async { again.send().await?.error_for_status()?.bytes().await }.await;
             match result {
                 Ok(b) => return Ok(b),
-                Err(e) if attempt + 1 < RETRIES && is_transient(&e) => {
-                    attempt += 1;
-                    tokio::time::sleep(backoff(attempt)).await;
-                }
-                Err(e) => return Err(e.into()),
+                Err(e) => retry.wait(e.into(), None).await?,
             }
         }
     }
 
-    /// Downloads one file, verifying its SHA-1 when known. Returns bytes transferred.
+    /// Downloads one file, verifying its SHA-1 when known. A dropped connection is waited
+    /// out and the file continues where it stopped. Returns bytes transferred.
     pub async fn download(&self, task: &DownloadTask, progress: Option<&Progress>) -> Result<u64> {
-        let mut attempt = 0;
-        let mut reported = 0u64;
-        loop {
-            match self.download_once(task, progress, &mut reported).await {
-                Ok(n) => return Ok(n),
-                Err(Error::Http(e)) if attempt + 1 < RETRIES && is_transient(&e) => {
-                    attempt += 1;
-                    tracing::warn!(url = %task.url, attempt, "download failed, retrying: {e}");
-                    tokio::time::sleep(backoff(attempt)).await;
-                }
-                Err(Error::Checksum { .. }) if attempt + 1 < RETRIES => {
-                    attempt += 1;
-                    tracing::warn!(url = %task.url, attempt, "checksum mismatch, retrying");
-                    tokio::time::sleep(backoff(attempt)).await;
-                }
-                Err(e) => return Err(e),
-            }
-        }
-    }
-
-    async fn download_once(
-        &self,
-        task: &DownloadTask,
-        progress: Option<&Progress>,
-        reported: &mut u64,
-    ) -> Result<u64> {
         if let Some(parent) = task.path.parent() {
             tokio::fs::create_dir_all(parent).await.at(parent)?;
         }
         let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
-        let mut part_name = part_path(&task.path)
+        let mut name = part_path(&task.path)
             .file_name()
             .unwrap_or_default()
             .to_os_string();
-        part_name.push(format!(".{seq}"));
-        let part = task.path.with_file_name(part_name);
-        let write_result = async {
-            let resp = self
-                .client
-                .get(&task.url)
-                .send()
-                .await?
-                .error_for_status()?;
-            let mut file = tokio::fs::File::create(&part).await.at(&part)?;
-            let mut hasher = Sha1::new();
-            let mut written = 0u64;
-            let mut stream = resp.bytes_stream();
-            while let Some(chunk) = stream.next().await {
-                if let Some(p) = progress {
-                    p.check()?;
-                }
-                let chunk = chunk?;
-                hasher.update(&chunk);
-                file.write_all(&chunk).await.at(&part)?;
-                written += chunk.len() as u64;
-                if let Some(p) = progress
-                    && written > *reported
-                {
-                    p.advance(written - *reported);
-                    *reported = written;
-                }
-            }
-            file.flush().await.at(&part)?;
-            drop(file);
-            Ok::<_, Error>((written, hex(&hasher.finalize())))
-        }
-        .await;
-        let (written, actual) = match write_result {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = tokio::fs::remove_file(&part).await;
-                return Err(e);
-            }
+        name.push(format!(".{seq}"));
+        let path = task.path.with_file_name(name);
+        let mut part = Part {
+            file: tokio::fs::File::create(&path).await.at(&path)?,
+            path: path.clone(),
+            hasher: Sha1::new(),
+            written: 0,
+            source: None,
         };
-        if let Some(expected) = &task.sha1
-            && !expected.eq_ignore_ascii_case(&actual)
-        {
-            let _ = tokio::fs::remove_file(&part).await;
-            return Err(Error::Checksum {
-                url: task.url.clone(),
-                expected: expected.clone(),
-                actual,
-            });
-        }
-        if let Err(e) = tokio::fs::rename(&part, &task.path).await.at(&task.path) {
-            let _ = tokio::fs::remove_file(&part).await;
+        let fetched = self.fetch(task, &mut part, progress).await;
+        let written = part.written;
+        drop(part);
+        let result = match fetched {
+            Ok(()) => tokio::fs::rename(&path, &task.path).await.at(&task.path),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = result {
+            let _ = tokio::fs::remove_file(&path).await;
             return Err(e);
         }
         if task.executable {
             set_executable(&task.path)?;
         }
         Ok(written)
+    }
+
+    /// Fills `part` with the whole, verified file.
+    async fn fetch(
+        &self,
+        task: &DownloadTask,
+        part: &mut Part,
+        progress: Option<&Progress>,
+    ) -> Result<()> {
+        let mut retry = Retry::new(true);
+        let mut reported = 0u64;
+        let mut mismatches = 0;
+        loop {
+            let before = part.written;
+            if let Err(e) = self.fetch_once(task, part, progress, &mut reported).await {
+                if part.written > before {
+                    retry.reset();
+                }
+                retry.wait(e, progress).await?;
+                continue;
+            }
+            part.file.flush().await.at(&part.path)?;
+            let Some(expected) = &task.sha1 else {
+                return Ok(());
+            };
+            let actual = hex(&part.hasher.clone().finalize());
+            if expected.eq_ignore_ascii_case(&actual) {
+                return Ok(());
+            }
+            mismatches += 1;
+            if mismatches >= QUICK_TRIES {
+                return Err(Error::Checksum {
+                    url: task.url.clone(),
+                    expected: expected.clone(),
+                    actual,
+                });
+            }
+            tracing::warn!(url = %task.url, "checksum mismatch, starting the file over");
+            part.restart().await?;
+            tokio::time::sleep(backoff(mismatches)).await;
+        }
+    }
+
+    async fn fetch_once(
+        &self,
+        task: &DownloadTask,
+        part: &mut Part,
+        progress: Option<&Progress>,
+        reported: &mut u64,
+    ) -> Result<()> {
+        // Without a hash there's no proof that two halves belong to the same file.
+        if part.written > 0 && task.sha1.is_none() {
+            part.restart().await?;
+        }
+        let mut req = match &part.source {
+            Some(url) => self.client.get(url.clone()),
+            None => self.client.get(&task.url),
+        };
+        if part.written > 0 {
+            req = req.header(reqwest::header::RANGE, format!("bytes={}-", part.written));
+        }
+        let mut resp = req.send().await?;
+        if part.written > 0 {
+            use reqwest::StatusCode;
+            let status = resp.status();
+            let continues = status == StatusCode::PARTIAL_CONTENT
+                && resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.starts_with(&format!("bytes {}-", part.written)));
+            if !continues && !status.is_server_error() && status != StatusCode::TOO_MANY_REQUESTS {
+                // This server can't continue the file: get all of it, from the start.
+                part.restart().await?;
+                if status != StatusCode::OK {
+                    resp = self.client.get(&task.url).send().await?;
+                }
+            }
+        }
+        let resp = resp.error_for_status()?;
+        part.source = Some(resp.url().clone());
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            if let Some(p) = progress {
+                p.check()?;
+            }
+            let chunk = chunk?;
+            part.file.write_all(&chunk).await.at(&part.path)?;
+            part.hasher.update(&chunk);
+            part.written += chunk.len() as u64;
+            if let Some(p) = progress
+                && part.written > *reported
+            {
+                p.advance(part.written - *reported);
+                *reported = part.written;
+            }
+        }
+        Ok(())
     }
 
     /// Downloads every task that is missing or invalid, `concurrency` at a time.
@@ -272,17 +411,19 @@ fn part_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
-fn is_transient(e: &reqwest::Error) -> bool {
+pub(crate) fn is_transient(e: &reqwest::Error) -> bool {
     e.is_timeout()
         || e.is_connect()
         || e.is_body()
+        // How reqwest reports a connection that was cut in the middle of a reply.
+        || e.is_decode()
         || e.is_request()
         || e.status()
-            .is_some_and(|s| s.is_server_error() || s.as_u16() == 429)
+            .is_some_and(|s| s.is_server_error() || matches!(s.as_u16(), 408 | 429))
 }
 
 fn backoff(attempt: u32) -> Duration {
-    Duration::from_millis(500 * 2u64.pow(attempt))
+    Duration::from_millis(250 << attempt.min(5))
 }
 
 #[cfg(unix)]
@@ -308,6 +449,155 @@ mod tests {
             part_path(Path::new("/a/b.jar")),
             PathBuf::from("/a/b.jar.part")
         );
+    }
+
+    /// Serves `body`, cutting the connection after `cut` bytes of each of the first
+    /// `cuts` replies. Returns the address and the `Range` start of every request.
+    async fn flaky_server(
+        body: Vec<u8>,
+        cut: usize,
+        cuts: usize,
+        ranges: bool,
+    ) -> (String, Arc<std::sync::Mutex<Vec<usize>>>) {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/f", listener.local_addr().unwrap());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        tokio::spawn(async move {
+            for n in 0..usize::MAX {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(s.read_u8().await.unwrap());
+                }
+                let head = String::from_utf8(head).unwrap().to_lowercase();
+                let from: usize = head
+                    .split_once("range: bytes=")
+                    .and_then(|(_, r)| r.split_once('-'))
+                    .map_or(0, |(n, _)| n.parse().unwrap());
+                log.lock().unwrap().push(from);
+                let from = if ranges { from } else { 0 };
+                let rest = &body[from..];
+                let status = if from > 0 {
+                    format!(
+                        "206 Partial Content\r\nContent-Range: bytes {from}-{}/{}",
+                        body.len() - 1,
+                        body.len()
+                    )
+                } else {
+                    "200 OK".into()
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    rest.len()
+                );
+                s.write_all(head.as_bytes()).await.unwrap();
+                let end = if n < cuts {
+                    cut.min(rest.len())
+                } else {
+                    rest.len()
+                };
+                s.write_all(&rest[..end]).await.unwrap();
+                s.shutdown().await.unwrap();
+            }
+        });
+        (url, seen)
+    }
+
+    /// Like `edge.forgecdn.net`: redirects to the real server, but answers 404 when asked
+    /// for part of a file.
+    async fn front_server(to: String) -> String {
+        let front = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(move |req: &wiremock::Request| {
+                if req.headers.contains_key("range") {
+                    wiremock::ResponseTemplate::new(404)
+                } else {
+                    wiremock::ResponseTemplate::new(302).insert_header("Location", to.as_str())
+                }
+            })
+            .mount(&front)
+            .await;
+        let url = format!("{}/f", front.uri());
+        // Keeps serving until the test process ends.
+        std::mem::forget(front);
+        url
+    }
+
+    #[tokio::test]
+    async fn continues_from_where_a_redirect_led() {
+        let (body, sha1) = sample();
+        let (real, seen) = flaky_server(body.clone(), 40_000, 2, true).await;
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("mod.jar");
+        let task = DownloadTask::new(front_server(real).await, &dest).sha1(Some(sha1));
+        Http::new().unwrap().download(&task, None).await.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), body);
+        assert_eq!(*seen.lock().unwrap(), [0, 40_000, 80_000]);
+    }
+
+    fn sample() -> (Vec<u8>, String) {
+        let body: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        let sha1 = hex(&Sha1::digest(&body));
+        (body, sha1)
+    }
+
+    #[tokio::test]
+    async fn continues_a_file_after_the_connection_drops() {
+        let (body, sha1) = sample();
+        // More drops than a fixed number of tries would survive.
+        let (url, seen) = flaky_server(body.clone(), 20_000, 4, true).await;
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("mod.jar");
+        let progress = Progress::new();
+        let task = DownloadTask::new(url, &dest).sha1(Some(sha1));
+        Http::new()
+            .unwrap()
+            .download(&task, Some(&progress))
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), body);
+        assert_eq!(*seen.lock().unwrap(), [0, 20_000, 40_000, 60_000, 80_000]);
+        assert_eq!(progress.counts().0, 100_000, "nothing is counted twice");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn starts_over_when_a_server_cant_continue() {
+        let (body, sha1) = sample();
+        let dir = tempfile::tempdir().unwrap();
+        for (n, sha1) in [Some(sha1), None].into_iter().enumerate() {
+            let (url, _) = flaky_server(body.clone(), 30_000, 2, false).await;
+            let dest = dir.path().join(format!("{n}.jar"));
+            let task = DownloadTask::new(url, &dest).sha1(sha1);
+            Http::new().unwrap().download(&task, None).await.unwrap();
+            assert_eq!(std::fs::read(&dest).unwrap(), body);
+        }
+    }
+
+    #[tokio::test]
+    async fn lookups_survive_a_cut_reply() {
+        let (url, seen) = flaky_server(b"[1,2,3]".to_vec(), 3, 1, false).await;
+        let v: Vec<u8> = Http::new().unwrap().get_json(&url).await.unwrap();
+        assert_eq!(v, [1, 2, 3]);
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn cancelling_stops_the_wait_for_a_connection() {
+        let progress = Arc::new(Progress::new());
+        let dir = tempfile::tempdir().unwrap();
+        // Nothing listens here.
+        let task = DownloadTask::new("http://127.0.0.1:9/f", dir.path().join("f"));
+        let p = Arc::clone(&progress);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            p.cancel();
+        });
+        let r = Http::new().unwrap().download(&task, Some(&progress)).await;
+        assert!(matches!(r, Err(Error::Cancelled)));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[tokio::test]

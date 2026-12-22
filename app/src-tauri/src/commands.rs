@@ -57,6 +57,7 @@ pub struct AppState {
     pub instances: InstanceManager,
     pub settings: Mutex<Settings>,
     pub accounts: Mutex<AccountStore>,
+    pub server: Mutex<crate::server::Host>,
     pub sessions: Sessions,
     pub secrets: SecretStore,
     pub tokens: Mutex<HashMap<Uuid, MicrosoftTokens>>,
@@ -85,11 +86,20 @@ impl AppState {
         ContentService::new(self.http.clone(), &self.curseforge_key())
     }
 
+    /// For installing whole packs: waits out a dropped connection instead of failing.
+    fn pack_content(&self) -> ContentService {
+        ContentService::new(self.http.patient(), &self.curseforge_key())
+    }
+
     fn msa(&self) -> CmdResult<MicrosoftAuth> {
         MicrosoftAuth::new(self.http.clone(), lock(&self.settings).msa_client_id()).map_err(err)
     }
 
-    fn install_options(&self, java_path: Option<PathBuf>, verify: Verify) -> InstallOptions {
+    pub(crate) fn install_options(
+        &self,
+        java_path: Option<PathBuf>,
+        verify: Verify,
+    ) -> InstallOptions {
         InstallOptions {
             java_path,
             concurrency: lock(&self.settings).concurrent_downloads.clamp(1, 64),
@@ -304,13 +314,40 @@ fn seed_options(paths: &Paths, instances: &InstanceManager, id: &str) {
     }
 }
 
-/// What the launcher shows, for Discord while no game runs. Nothing when presence is off.
+/// "Minecraft 1.21.1 with NeoForge", or "Horizon".
+fn version_line(instance: &Instance) -> String {
+    if instance.config.loader == ModLoader::Horizon {
+        return "Horizon".to_owned();
+    }
+    let loader = match instance.config.loader {
+        ModLoader::Vanilla => String::new(),
+        l => format!(" with {}", l.name()),
+    };
+    format!("Minecraft {}{loader}", instance.config.game_version)
+}
+
+/// What Discord shows for a game that just started.
+pub fn presence_game(instance: &Instance, started: DateTime<Utc>) -> crate::presence::Game {
+    let mods = std::fs::read_dir(instance.game_dir().join("mods")).map_or(0, |r| {
+        r.flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".jar"))
+            .count()
+    });
+    crate::presence::Game {
+        id: instance.id.clone(),
+        name: instance.config.name.clone(),
+        version: version_line(instance),
+        mods,
+        image: instance.config.icon_url.clone(),
+        started: started.timestamp(),
+        played_before: instance.config.playtime_secs,
+    }
+}
+
+/// What the launcher shows, for Discord while no game runs.
 #[tauri::command]
 pub fn set_presence(state: State<'_, AppState>, details: Option<String>, line: Option<String>) {
-    let on = lock(&state.settings).discord_presence;
-    state
-        .presence
-        .browsing(details.filter(|_| on).map(|d| (d, line)));
+    state.presence.browsing(details.map(|d| (d, line)));
 }
 
 #[tauri::command]
@@ -521,6 +558,9 @@ async fn adopt_icon(http: &Http, instances: &InstanceManager, id: &str, src: &st
 
 #[tauri::command]
 pub async fn delete_instance(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    if state.host().active() == Some(id.as_str()) {
+        return Err("Stop the server before deleting this instance".into());
+    }
     if state_is_running(&state, &id) {
         return Err("Stop the game before deleting this instance".into());
     }
@@ -538,9 +578,7 @@ pub async fn delete_instance(state: State<'_, AppState>, id: String) -> CmdResul
 pub fn save_settings(state: State<'_, AppState>, mut settings: Settings) -> CmdResult<Settings> {
     settings.appearance.sanitize();
     settings.save(&state.paths).map_err(err)?;
-    if !settings.discord_presence {
-        state.presence.browsing(None);
-    }
+    state.presence.set_enabled(settings.discord_presence);
     *lock(&state.settings) = settings.clone();
     Ok(settings)
 }
@@ -915,15 +953,7 @@ pub async fn launch(
         let notify = |app: &AppHandle| {
             let _ = app.emit("session-ended", &instance.id);
         };
-        let what = if horizon_instance {
-            "Horizon".to_owned()
-        } else {
-            let loader = match instance.config.loader {
-                ModLoader::Vanilla => String::new(),
-                l => format!(" with {}", l.name()),
-            };
-            format!("Minecraft {}{loader}", instance.config.game_version)
-        };
+        let what = version_line(&instance);
         push(LogLine::launcher(
             LogLevel::Info,
             format!("Preparing {what}"),
@@ -1120,26 +1150,7 @@ pub async fn launch(
 
         let started = Utc::now();
         set_phase(Phase::Running { since: started });
-        if settings.discord_presence {
-            let mods = std::fs::read_dir(instance.game_dir().join("mods"))
-                .map(|r| {
-                    r.flatten()
-                        .filter(|e| e.file_name().to_string_lossy().ends_with(".jar"))
-                        .count()
-                })
-                .unwrap_or(0);
-            let state_line = match mods {
-                0 => what.clone(),
-                1 => format!("{what}, 1 mod"),
-                n => format!("{what}, {n} mods"),
-            };
-            presence.playing(
-                &instance.config.name,
-                &state_line,
-                instance.config.icon_url.as_deref(),
-                started.timestamp(),
-            );
-        }
+        presence.started(presence_game(&instance, started));
         let window = app.get_webview_window("main");
         if settings.hide_on_launch
             && let Some(w) = &window
@@ -1207,9 +1218,7 @@ pub async fn launch(
         {
             let _ = w.unminimize();
         }
-        if settings.discord_presence {
-            presence.clear();
-        }
+        presence.ended(&instance.id);
 
         match outcome {
             Ok(exit) => {
@@ -1488,7 +1497,7 @@ pub struct PackRequest {
 
 #[tauri::command]
 pub fn install_pack(state: State<'_, AppState>, request: PackRequest) -> CmdResult<u64> {
-    let content = state.content();
+    let content = state.pack_content();
     let instances = state.instances.clone();
     let paths = state.paths.clone();
     let cache = state.paths.meta_dir().join("packs");
@@ -1545,7 +1554,7 @@ pub fn install_pack(state: State<'_, AppState>, request: PackRequest) -> CmdResu
 
 #[tauri::command]
 pub fn import_pack_file(state: State<'_, AppState>, path: PathBuf) -> CmdResult<u64> {
-    let content = state.content();
+    let content = state.pack_content();
     let instances = state.instances.clone();
     let paths = state.paths.clone();
     let concurrency = lock(&state.settings).concurrent_downloads.clamp(1, 64);
@@ -1802,7 +1811,7 @@ pub fn coop_join(
 ) -> CmdResult<u64> {
     let parsed = elysium_core::sync::ShareCode::decode(&code).map_err(err)?;
     let (http, instances, paths) = (
-        state.http.clone(),
+        state.http.patient(),
         state.instances.clone(),
         state.paths.clone(),
     );
