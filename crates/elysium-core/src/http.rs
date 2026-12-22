@@ -352,20 +352,48 @@ impl Http {
         verify: Verify,
         progress: Arc<Progress>,
     ) -> Result<()> {
+        self.download_all_but(tasks, concurrency, verify, progress, |_| false)
+            .await
+            .map(|_| ())
+    }
+
+    /// Like [`download_all`](Self::download_all), but carries on past errors that `skip`
+    /// accepts. Returns where the skipped files would have gone.
+    pub async fn download_all_but(
+        &self,
+        tasks: Vec<DownloadTask>,
+        concurrency: usize,
+        verify: Verify,
+        progress: Arc<Progress>,
+        skip: impl Fn(&Error) -> bool,
+    ) -> Result<Vec<PathBuf>> {
         let pending = filter_pending(tasks, verify).await?;
+        let skipped = std::sync::Mutex::new(Vec::new());
         if pending.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         progress.add_total(pending.iter().map(|t| t.size.unwrap_or(0)).sum());
         futures::stream::iter(pending.into_iter().map(Ok))
             .try_for_each_concurrent(concurrency.max(1), |task| {
                 let progress = Arc::clone(&progress);
+                let (skip, skipped) = (&skip, &skipped);
                 async move {
                     progress.check()?;
-                    self.download(&task, Some(&progress)).await.map(|_| ())
+                    match self.download(&task, Some(&progress)).await {
+                        Err(e) if skip(&e) => {
+                            tracing::info!("skipped {}: {e}", task.path.display());
+                            skipped
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push(task.path);
+                            Ok(())
+                        }
+                        r => r.map(|_| ()),
+                    }
                 }
             })
-            .await
+            .await?;
+        Ok(skipped.into_inner().unwrap_or_else(|e| e.into_inner()))
     }
 }
 

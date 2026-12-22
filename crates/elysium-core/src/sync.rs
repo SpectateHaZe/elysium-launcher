@@ -60,12 +60,16 @@ const SKIP_DIRS: &[&str] = &[
     "embersatlas",
     "distant_horizons_server_data",
     "replay_recordings",
+    // What these mods remember about the worlds and servers this player visited.
+    "rustling_leaves",
+    "esm",
+    "debug",
 ];
 /// Files the game, the loader or a tool writes while running. They aren't part of a pack,
 /// and native code is never sent to friends.
 const SKIP_EXTENSIONS: &[&str] = &[
-    "bak", "log", "tmp", "part", "old", "dmp", "hprof", "dll", "exe", "so", "dylib", "x", "bat",
-    "cmd", "ps1",
+    "bak", "log", "tmp", "part", "old", "dat_old", "dmp", "hprof", "dll", "exe", "so", "dylib",
+    "x", "bat", "cmd", "ps1",
 ];
 /// Top-level files that hold one player's own settings or history.
 const SKIP_FILES: &[&str] = &[
@@ -1859,9 +1863,19 @@ pub async fn sync(
     let _guard = lock.lock().await;
     let mut attempt = 0;
     loop {
-        match sync_once(http, instances, id, concurrency, Arc::clone(&progress)).await {
+        let last = attempt == 2;
+        match sync_once(
+            http,
+            instances,
+            id,
+            concurrency,
+            last,
+            Arc::clone(&progress),
+        )
+        .await
+        {
             // The owner changed a file after sending the list: ask for a new list.
-            Err(e) if attempt < 2 && changed_underneath(&e) => {
+            Err(e) if !last && changed_underneath(&e) => {
                 attempt += 1;
                 tracing::info!("the pack changed during a sync, starting over: {e}");
                 tokio::time::sleep(Duration::from_millis(700)).await;
@@ -1879,11 +1893,15 @@ fn changed_underneath(e: &Error) -> bool {
     }
 }
 
+/// One pass. The game rewrites configs and the like while the owner plays, so on the
+/// `last` try such files are left for the next sync instead of failing the whole pack.
+/// Mods still have to match.
 async fn sync_once(
     http: &Http,
     instances: &InstanceManager,
     id: &str,
     concurrency: usize,
+    last: bool,
     progress: Arc<Progress>,
 ) -> Result<SyncReport> {
     let instance = instances.get(id)?;
@@ -1959,14 +1977,31 @@ async fn sync_once(
             direct_tasks.extend(public_tasks.into_iter().map(|(_, fallback)| fallback));
         }
     }
+    let mut skipped = Vec::new();
     if !direct_tasks.is_empty() {
-        http.download_all(
-            direct_tasks,
-            concurrency,
-            Verify::Hash,
-            Arc::clone(&progress),
-        )
-        .await?;
+        let mods = game_dir.join("mods");
+        let (needed, rest): (Vec<_>, Vec<_>) = direct_tasks
+            .into_iter()
+            .partition(|t| t.path.starts_with(&mods));
+        http.download_all(needed, concurrency, Verify::Hash, Arc::clone(&progress))
+            .await?;
+        // Everything else is fetched before starting over, so a new try has little left.
+        skipped = http
+            .download_all_but(
+                rest,
+                concurrency,
+                Verify::Hash,
+                Arc::clone(&progress),
+                changed_underneath,
+            )
+            .await?;
+        if !skipped.is_empty() && !last {
+            return Err(Error::Checksum {
+                url: format!("{} file(s) in {}", skipped.len(), code.name),
+                expected: "the listed version".into(),
+                actual: "a newer one".into(),
+            });
+        }
     }
 
     // Files the owner removed. Files the player added themselves are left alone.
@@ -2032,10 +2067,16 @@ async fn sync_once(
         .files
         .iter()
         .filter(|f| syncable(&f.path))
+        .filter(|f| !safe_join(&game_dir, &f.path).is_ok_and(|p| skipped.contains(&p)))
         .map(|f| (f.path.clone(), f.sha1.clone()))
         .chain(stuck)
         .collect();
-    state.last_fingerprint = manifest.fingerprint;
+    // Files left out this time should make the next check see something new.
+    state.last_fingerprint = if skipped.is_empty() {
+        manifest.fingerprint
+    } else {
+        Some(String::new())
+    };
     fsutil::write_json_atomic(&state_path, &state)?;
     Ok(SyncReport { updated, removed })
 }
@@ -2471,6 +2512,8 @@ mod tests {
         // Generated files and native code stay on the owner's PC.
         assert!(!syncable("voxy-before-fog.bak"));
         assert!(!syncable("glfw.dll"));
+        assert!(!syncable("rustling_leaves/servers/a/r.0.0.bin"));
+        assert!(!syncable("servers.dat_old"));
         assert!(!syncable("hs_err_pid26244.log"));
         assert!(!syncable("mods/big.jar.part.12"));
         assert!(!syncable("config/showthelyrics/cache3/song.lrc"));
@@ -2583,6 +2626,95 @@ mod tests {
             url: None,
             icon_url: None,
         }
+    }
+
+    #[tokio::test]
+    async fn joining_works_while_the_owner_is_playing() {
+        use wiremock::matchers::{path_regex, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let sha1 = |b: &[u8]| fsutil::hex(&<sha1::Sha1 as sha1::Digest>::digest(b));
+        let file = |path: &str, listed: &[u8]| SyncFile {
+            path: path.into(),
+            sha1: sha1(listed),
+            size: listed.len() as u64,
+            url: None,
+        };
+        let manifest = |busy: &[u8], jar: &[u8]| SyncManifest {
+            name: "Pack".into(),
+            game_version: "1.21.1".into(),
+            loader: ModLoader::Vanilla,
+            loader_version: None,
+            files: vec![
+                file("mods/a.jar", jar),
+                file("config/still.toml", b"still"),
+                file("config/busy.toml", busy),
+            ],
+            entries: Vec::new(),
+            icon: None,
+            fingerprint: Some("now".into()),
+        };
+        // Files as they are on the owner's PC. The game keeps changing `busy.toml`, so
+        // it never matches the list.
+        let host = MockServer::start().await;
+        for (p, body) in [
+            ("mods/a.jar", "mod a"),
+            ("config/still.toml", "still"),
+            ("config/busy.toml", "new"),
+        ] {
+            Mock::given(path_regex("/file$"))
+                .and(query_param("p", p))
+                .respond_with(ResponseTemplate::new(200).set_body_string(body))
+                .mount(&host)
+                .await;
+        }
+        let list = |m: SyncManifest| {
+            Mock::given(path_regex("/manifest$"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(m))
+        };
+        let code = ShareCode {
+            addrs: vec![host.address().to_string()],
+            token: new_token(),
+            name: "Pack".into(),
+            role: ShareRole::ReadOnly,
+        }
+        .encode();
+        let http = Http::new().unwrap();
+        let progress = || Arc::new(Progress::new());
+        let tmp = tempfile::tempdir().unwrap();
+        let friend = InstanceManager::new(tmp.path());
+
+        let playing = list(manifest(b"old", b"mod a"))
+            .mount_as_scoped(&host)
+            .await;
+        let id = join(&http, &friend, &code, 4, progress()).await.unwrap();
+        let joined = friend.get(&id).unwrap();
+        let mine = joined.game_dir();
+        assert_eq!(std::fs::read(mine.join("mods/a.jar")).unwrap(), b"mod a");
+        assert!(mine.join("config/still.toml").is_file());
+        assert!(!mine.join("config/busy.toml").exists());
+        let state: SyncState = fsutil::read_json(&joined.dir.join(SYNC_FILE))
+            .unwrap()
+            .unwrap();
+        assert!(!state.files.contains_key("config/busy.toml"));
+        assert_eq!(state.last_fingerprint.as_deref(), Some(""));
+        drop(playing);
+
+        // Once it settles, the next sync brings what was left out.
+        let settled = list(manifest(b"new", b"mod a"))
+            .mount_as_scoped(&host)
+            .await;
+        sync(&http, &friend, &id, 4, progress()).await.unwrap();
+        assert_eq!(
+            std::fs::read(mine.join("config/busy.toml")).unwrap(),
+            b"new"
+        );
+        drop(settled);
+
+        // A mod that doesn't match is never skipped: the pack wouldn't work.
+        let _wrong = list(manifest(b"new", b"other"))
+            .mount_as_scoped(&host)
+            .await;
+        assert!(join(&http, &friend, &code, 4, progress()).await.is_err());
     }
 
     #[tokio::test(flavor = "multi_thread")]
