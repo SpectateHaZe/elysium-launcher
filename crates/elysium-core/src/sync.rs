@@ -71,8 +71,57 @@ const SKIP_EXTENSIONS: &[&str] = &[
     "bak", "log", "tmp", "part", "old", "dat_old", "dmp", "hprof", "dll", "exe", "so", "dylib",
     "x", "bat", "cmd", "ps1",
 ];
+/// The multiplayer server list. Every player keeps their own.
+const SERVER_LIST: &str = "servers.dat";
+/// Mods that only change how the game looks, sounds or runs for one player, and whose
+/// config names don't say so. Matched against the start of the name inside `config/`.
+const CLIENT_CONFIGS: &[&str] = &[
+    "ambientsounds",
+    "appleskin",
+    "badoptimizations",
+    "betterf3",
+    "chat_heads",
+    "controlling",
+    "distanthorizons",
+    "dynamic_fps",
+    "emi",
+    "emotecraft",
+    "entity_model_features",
+    "entity_texture_features",
+    "entityculling",
+    "euphoria_patcher",
+    "extremesoundmuffler",
+    "fancymenu",
+    "immediatelyfast",
+    "iris",
+    "itemscroller",
+    "jade",
+    "jei",
+    "justzoom",
+    "minihud",
+    "modmenu",
+    "moreculling",
+    "mousetweaks",
+    "notenoughanimations",
+    "oculus",
+    "particle_core",
+    "presencefootsteps",
+    "rei",
+    "roughlyenoughitems",
+    "showthelyrics",
+    "skinlayers",
+    "sodium",
+    "sound_physics",
+    "sounds",
+    "tweakeroo",
+    "voicechat",
+    "voxy",
+    "xaero",
+    "zoomify",
+];
 /// Top-level files that hold one player's own settings or history.
 const SKIP_FILES: &[&str] = &[
+    SERVER_LIST,
     "options.txt",
     "optionsof.txt",
     "optionsshaders.txt",
@@ -458,6 +507,72 @@ pub fn syncable(rel: &str) -> bool {
     }
 }
 
+/// Whether the owner sends a file. Launchers before 0.1.26 delete a server list the owner
+/// stops sending, so it stays in the list for them; newer ones ignore it.
+fn offered(rel: &str) -> bool {
+    syncable(rel) || rel == SERVER_LIST
+}
+
+/// Who decides what a synced file contains once a friend has it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ownership {
+    /// Mods, packs and scripts: always the same as the owner's.
+    Pack,
+    /// Gameplay configs: follow the owner until the friend changes them.
+    PackUntilEdited,
+    /// Personal settings: the owner's copy is only a starting point.
+    Player,
+}
+
+fn ownership(rel: &str) -> Ownership {
+    let rel = rel.to_ascii_lowercase();
+    let Some((top, rest)) = rel.split_once('/') else {
+        // Loose files in the game folder are things mods remember about the player.
+        return Ownership::Player;
+    };
+    match top {
+        "config" => {
+            let client = rest
+                .split(['/', '.', '-', '_', ' '])
+                .any(|word| word == "client");
+            if client || is_client_config(rest) {
+                Ownership::Player
+            } else {
+                Ownership::PackUntilEdited
+            }
+        }
+        "defaultconfigs" | "serverconfig" => Ownership::PackUntilEdited,
+        // Iris keeps a shader's settings next to it as `shader.zip.txt`.
+        "shaderpacks" if rest.ends_with(".txt") => Ownership::Player,
+        _ => Ownership::Pack,
+    }
+}
+
+/// `name` is lowercase and relative to `config/`. Whole words only, so `emi` doesn't
+/// match `emissive.toml`.
+fn is_client_config(name: &str) -> bool {
+    CLIENT_CONFIGS.iter().any(|c| {
+        name.strip_prefix(c)
+            .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_alphabetic()))
+    })
+}
+
+/// Whether the friend's copy of a file stays as it is instead of matching the owner's.
+/// `synced` is its SHA-1 as of the last sync.
+fn keeps_own(rel: &str, dest: &Path, synced: Option<&String>, role: ShareRole) -> bool {
+    match ownership(rel) {
+        Ownership::Pack => false,
+        Ownership::Player => dest.is_file(),
+        // Co-op builders edit one set of configs together.
+        Ownership::PackUntilEdited if role == ShareRole::Coop => false,
+        // A file that can't be read is in use, so leave it alone too.
+        Ownership::PackUntilEdited => {
+            dest.is_file()
+                && synced.is_some_and(|old| fsutil::sha1_file(dest).map_or(true, |now| now != *old))
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CoopTargetKind {
     ModOrPack,
@@ -639,7 +754,7 @@ pub fn build_manifest(instance: &Instance, cache: &HashCache) -> Result<SyncMani
                 }
                 continue;
             }
-            if !ft.is_file() || !syncable(&rel) {
+            if !ft.is_file() || !offered(&rel) {
                 continue;
             }
             let Ok(meta) = entry.metadata() else { continue };
@@ -1131,7 +1246,7 @@ async fn handle(stream: &mut TcpStream, instances: &InstanceManager, hub: &CoopH
             "file" => {
                 let rel = query_param(&url, "p").unwrap_or_default();
                 let game_dir = instance.game_dir();
-                let path = (syncable(&rel))
+                let path = offered(&rel)
                     .then(|| safe_join(&game_dir, &rel).ok())
                     .flatten()
                     .and_then(|p| {
@@ -1931,13 +2046,19 @@ async fn sync_once(
     let game_dir = instance.game_dir();
     let mut public_tasks = Vec::new();
     let mut direct_tasks = Vec::new();
+    let mut kept = std::collections::HashSet::new();
     for f in &manifest.files {
         if !syncable(&f.path) {
             continue;
         }
         let dest = safe_join(&game_dir, &f.path)?;
-        let current = state.files.get(&f.path) == Some(&f.sha1)
-            && std::fs::metadata(&dest).is_ok_and(|m| m.len() == f.size);
+        let synced = state.files.get(&f.path);
+        if keeps_own(&f.path, &dest, synced, code.role) {
+            kept.insert(f.path.as_str());
+            continue;
+        }
+        let current =
+            synced == Some(&f.sha1) && std::fs::metadata(&dest).is_ok_and(|m| m.len() == f.size);
         if current {
             continue;
         }
@@ -2018,6 +2139,9 @@ async fn sync_once(
         let Ok(full) = safe_join(&game_dir, path) else {
             continue;
         };
+        if keeps_own(path, &full, Some(sha1), code.role) {
+            continue;
+        }
         match std::fs::remove_file(&full) {
             Ok(()) => removed += 1,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -2068,7 +2192,16 @@ async fn sync_once(
         .iter()
         .filter(|f| syncable(&f.path))
         .filter(|f| !safe_join(&game_dir, &f.path).is_ok_and(|p| skipped.contains(&p)))
-        .map(|f| (f.path.clone(), f.sha1.clone()))
+        .filter_map(|f| {
+            // For a file the friend changed, what they last got from the owner is what
+            // tells the next sync that it's theirs.
+            let sha1 = if kept.contains(f.path.as_str()) {
+                state.files.get(&f.path)?
+            } else {
+                &f.sha1
+            };
+            Some((f.path.clone(), sha1.clone()))
+        })
         .chain(stuck)
         .collect();
     // Files left out this time should make the next check see something new.
@@ -2498,7 +2631,8 @@ mod tests {
     fn only_pack_files_sync() {
         assert!(syncable("mods/sodium.jar"));
         assert!(syncable("config/sodium-options.json"));
-        assert!(syncable("servers.dat"));
+        assert!(!syncable("servers.dat"));
+        assert!(offered("servers.dat"));
         assert!(!syncable("options.txt"));
         assert!(!syncable("OPTIONS.TXT"));
         assert!(!syncable("./options.txt"));
@@ -2611,6 +2745,109 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn personal_settings_are_told_from_the_packs() {
+        for player in [
+            "config/create-client.toml",
+            "config/create/client.toml",
+            "config/sodium-options.json",
+            "config/voicechat/voicechat-client.properties",
+            "config/iris.properties",
+            "config/MouseTweaks.cfg",
+            "config/ftbchunks-client.snbt",
+            "shaderpacks/Complementary.zip.txt",
+            "patchouli_data.json",
+        ] {
+            assert_eq!(ownership(player), Ownership::Player, "{player}");
+        }
+        for shared in [
+            "config/create-server.toml",
+            "config/create-common.toml",
+            "config/emissive.toml",
+            "defaultconfigs/create-server.toml",
+        ] {
+            assert_eq!(ownership(shared), Ownership::PackUntilEdited, "{shared}");
+        }
+        for pack in [
+            "mods/a.jar",
+            "kubejs/client_scripts/main.js",
+            "shaderpacks/Complementary.zip",
+        ] {
+            assert_eq!(ownership(pack), Ownership::Pack, "{pack}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn friends_keep_their_own_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let owner = InstanceManager::new(tmp.path().join("owner"));
+        let friend = InstanceManager::new(tmp.path().join("friend"));
+        let pack = owner.create("Pack", "1.21.1").unwrap();
+        let host = pack.game_dir();
+        let put = |dir: &Path, rel: &str, text: &str| {
+            let p = dir.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+        const CLIENT: &str = "config/a-client.toml";
+        const EDITED: &str = "config/a-server.toml";
+        const UNTOUCHED: &str = "config/b-server.toml";
+        const GONE: &str = "config/c-server.toml";
+        put(&host, "mods/a.jar", "mod a");
+        put(&host, "servers.dat", "owner's servers");
+        for rel in [CLIENT, EDITED, UNTOUCHED, GONE] {
+            put(&host, rel, "owner 1");
+        }
+        let token = start_sharing(&pack).unwrap();
+        let port = serve(owner.clone(), 0).await.unwrap();
+        let code = ShareCode {
+            addrs: vec![format!("127.0.0.1:{port}")],
+            token,
+            name: "Pack".into(),
+            role: ShareRole::ReadOnly,
+        }
+        .encode();
+        let http = Http::new().unwrap();
+        let progress = || Arc::new(Progress::new());
+        let id = join(&http, &friend, &code, 4, progress()).await.unwrap();
+        let joined = friend.get(&id).unwrap();
+        let mine = joined.game_dir();
+        let read = |rel: &str| std::fs::read_to_string(mine.join(rel)).unwrap();
+        // The owner's settings are the starting point, but never their server list.
+        assert_eq!(read(CLIENT), "owner 1");
+        assert_eq!(read(EDITED), "owner 1");
+        assert!(!mine.join("servers.dat").exists());
+
+        // As if an older Elysium had synced the server list too.
+        let path = joined.dir.join(SYNC_FILE);
+        let mut state: SyncState = fsutil::read_json(&path).unwrap().unwrap();
+        state.files.insert("servers.dat".into(), "0".repeat(40));
+        fsutil::write_json_atomic(&path, &state).unwrap();
+        put(&mine, "servers.dat", "my servers");
+        put(&mine, EDITED, "my own value");
+        put(&mine, GONE, "my own value");
+
+        // Same length as the friend's text: only the content tells them apart.
+        for rel in [CLIENT, EDITED, UNTOUCHED] {
+            put(&host, rel, "owner 2 new!");
+        }
+        std::fs::remove_file(host.join(GONE)).unwrap();
+        // Twice, since the second sync relies on what the first one remembered.
+        for _ in 0..2 {
+            sync(&http, &friend, &id, 4, progress()).await.unwrap();
+            assert_eq!(read("servers.dat"), "my servers");
+            assert_eq!(read(CLIENT), "owner 1");
+            assert_eq!(read(EDITED), "my own value");
+            assert_eq!(read(GONE), "my own value");
+            assert_eq!(read(UNTOUCHED), "owner 2 new!");
+        }
+
+        // Deleting a changed file brings the owner's version back.
+        std::fs::remove_file(mine.join(EDITED)).unwrap();
+        sync(&http, &friend, &id, 4, progress()).await.unwrap();
+        assert_eq!(read(EDITED), "owner 2 new!");
     }
 
     fn entry(file: &str, project: &str) -> ContentEntry {
