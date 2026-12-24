@@ -959,37 +959,99 @@ pub async fn launch(
             format!("Preparing {what}"),
         ));
 
-        // A friend's pack: pick up the owner's changes first. If the owner's PC can't
-        // be reached, play the version already here.
         if elysium_core::sync::is_synced(&instance) {
+            use tauri_plugin_dialog::{
+                DialogExt, MessageDialogButtons, MessageDialogKind, MessageDialogResult,
+            };
             let concurrency = settings.concurrent_downloads.clamp(1, 64);
-            match elysium_core::sync::sync(
-                &http,
-                &instances,
-                &instance.id,
-                concurrency,
-                Arc::clone(&progress),
-            )
-            .await
-            {
-                Ok(r) if r.updated + r.removed > 0 => push(LogLine::launcher(
-                    LogLevel::Info,
-                    format!(
-                        "Synced the pack: {} file(s) updated, {} removed",
-                        r.updated, r.removed
-                    ),
-                )),
-                Ok(_) => {}
-                Err(elysium_core::Error::Cancelled) => {
-                    push(LogLine::launcher(LogLevel::Warn, "Launch cancelled"));
-                    set_phase(Phase::Stopped);
-                    notify(&app);
-                    return;
+            loop {
+                let result = elysium_core::sync::sync(
+                    &http,
+                    &instances,
+                    &instance.id,
+                    concurrency,
+                    Arc::clone(&progress),
+                )
+                .await;
+                match result {
+                    Ok(r) => {
+                        push(LogLine::launcher(
+                            LogLevel::Info,
+                            format!(
+                                "Synced the pack: {} file(s) updated, {} removed",
+                                r.updated, r.removed
+                            ),
+                        ));
+                        break;
+                    }
+                    Err(elysium_core::Error::Cancelled) => {}
+                    Err(e) if progress.check().is_ok() => {
+                        let cached = elysium_core::sync::can_launch_cached(&instance);
+                        let detail = match e {
+                            elysium_core::Error::Io { path, .. } => format!(
+                                "Check disk space and close programs using {}.",
+                                path.file_name().unwrap_or_default().to_string_lossy()
+                            ),
+                            _ => "Check your connection and make sure the host has Elysium open."
+                                .to_string(),
+                        };
+                        let (warning, buttons) = if cached {
+                            (
+                                "Your saved pack may be outdated.",
+                                MessageDialogButtons::YesNoCancelCustom(
+                                    "Retry".into(),
+                                    "Play anyway".into(),
+                                    "Cancel".into(),
+                                ),
+                            )
+                        } else {
+                            (
+                                "The local pack may be incomplete. Finish syncing before playing.",
+                                MessageDialogButtons::OkCancelCustom(
+                                    "Retry".into(),
+                                    "Cancel".into(),
+                                ),
+                            )
+                        };
+                        push(LogLine::launcher(
+                            LogLevel::Warn,
+                            format!("Pack sync failed. {warning} {detail}"),
+                        ));
+                        if progress.is_cancelled() {
+                            set_phase(Phase::Stopped);
+                            notify(&app);
+                            return;
+                        }
+                        let (tx, rx) = oneshot::channel();
+                        app.dialog()
+                            .message(format!("{warning}\n\n{detail}"))
+                            .title("Shared pack couldn't sync")
+                            .kind(MessageDialogKind::Warning)
+                            .buttons(buttons)
+                            .show_with_result(move |choice| {
+                                let _ = tx.send(choice);
+                            });
+                        let choice = rx.await.unwrap_or_default();
+                        if progress.check().is_ok() {
+                            match choice {
+                                MessageDialogResult::Custom(label) if label == "Retry" => continue,
+                                MessageDialogResult::Custom(label)
+                                    if cached && label == "Play anyway" =>
+                                {
+                                    break;
+                                }
+                                MessageDialogResult::Yes | MessageDialogResult::Ok => continue,
+                                MessageDialogResult::No if cached => break,
+                                _ => {}
+                            }
+                        }
+                    }
+                    Err(_) => {}
                 }
-                Err(e) => push(LogLine::launcher(
-                    LogLevel::Warn,
-                    format!("Couldn't sync the pack, playing the version you have: {e}"),
-                )),
+                push(LogLine::launcher(LogLevel::Warn, "Launch cancelled"));
+                set_phase(Phase::Stopped);
+                notify(&app);
+                return;
             }
         }
         // The sync may have changed the game or loader version.

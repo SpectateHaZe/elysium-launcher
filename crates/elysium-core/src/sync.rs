@@ -1729,6 +1729,28 @@ pub fn is_synced(instance: &Instance) -> bool {
     instance.dir.join(SYNC_FILE).is_file()
 }
 
+const PENDING: &str = "sync-incomplete";
+
+/// Check only on failure, so normal launches never rehash the entire pack.
+pub fn can_launch_cached(instance: &Instance) -> bool {
+    if !matches!(instance.dir.join(PENDING).try_exists(), Ok(false)) {
+        return false;
+    }
+    let Ok(Some(state)) = fsutil::read_json::<SyncState>(&instance.dir.join(SYNC_FILE)) else {
+        return false;
+    };
+    let game = instance.game_dir();
+    state.last_fingerprint.is_some()
+        && state
+            .files
+            .iter()
+            .filter(|(path, _)| path.starts_with("mods/"))
+            .all(|(path, hash)| {
+                safe_join(&game, path)
+                    .is_ok_and(|p| fsutil::sha1_file(&p).is_ok_and(|h| h == *hash))
+            })
+}
+
 /// Whether this instance joined a friend's Co-op building session.
 pub fn is_coop_guest(instance: &Instance) -> bool {
     fsutil::read_json::<SyncState>(&instance.dir.join(SYNC_FILE))
@@ -1893,7 +1915,16 @@ async fn fetch_with(
     loop {
         tries -= 1;
         progress.check()?;
-        match fetch(code).await {
+        let request = fetch(code);
+        tokio::pin!(request);
+        let result = loop {
+            tokio::select! {
+                r = &mut request => break r,
+                _ = tokio::time::sleep(Duration::from_millis(200)) => progress.check()?,
+            }
+        };
+        progress.check()?;
+        match result {
             Err(e) if tries > 0 => tracing::info!("asking for the pack again: {e}"),
             r => return r,
         }
@@ -1976,11 +2007,13 @@ pub async fn sync(
 ) -> Result<SyncReport> {
     let lock = sync_lock(&instances.get(id)?);
     let _guard = lock.lock().await;
+    // Import, Play and Sync Now must tolerate the same network interruptions.
+    let http = http.patient();
     let mut attempt = 0;
     loop {
         let last = attempt == 2;
         match sync_once(
-            http,
+            &http,
             instances,
             id,
             concurrency,
@@ -2031,6 +2064,16 @@ async fn sync_once(
     code.addrs.retain(|a| *a != addr);
     code.addrs.insert(0, addr.clone());
 
+    // Persist across restarts. Once mutations begin, only a complete sync clears this.
+    let pending = instance.dir.join(PENDING);
+    let interrupted = pending.exists();
+    let last_sync = std::fs::metadata(&state_path)
+        .and_then(|m| m.modified())
+        .ok();
+    std::fs::write(&pending, b"").map_err(|source| Error::Io {
+        path: pending.clone(),
+        source,
+    })?;
     let c = &instance.config;
     if c.game_version != manifest.game_version
         || c.loader != manifest.loader
@@ -2057,8 +2100,17 @@ async fn sync_once(
             kept.insert(f.path.as_str());
             continue;
         }
-        let current =
-            synced == Some(&f.sha1) && std::fs::metadata(&dest).is_ok_and(|m| m.len() == f.size);
+        let current = synced == Some(&f.sha1)
+            && std::fs::metadata(&dest).is_ok_and(|m| {
+                if m.len() != f.size {
+                    return false;
+                }
+                // A manual replacement or interrupted update can leave a same-size old JAR.
+                let unchanged = matches!((last_sync, m.modified()), (Some(t), Ok(mt)) if mt < t);
+                !f.path.starts_with("mods/")
+                    || (!interrupted && unchanged)
+                    || fsutil::sha1_file(&dest).is_ok_and(|h| h == f.sha1)
+            });
         if current {
             continue;
         }
@@ -2147,6 +2199,12 @@ async fn sync_once(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
                 tracing::warn!("couldn't remove {path} yet: {e}");
+                if path.starts_with("mods/") {
+                    return Err(Error::Io {
+                        path: full,
+                        source: e,
+                    });
+                }
                 stuck.push((path.clone(), sha1.clone()));
             }
         }
@@ -2211,6 +2269,10 @@ async fn sync_once(
         Some(String::new())
     };
     fsutil::write_json_atomic(&state_path, &state)?;
+    std::fs::remove_file(&pending).map_err(|source| Error::Io {
+        path: pending,
+        source,
+    })?;
     Ok(SyncReport { updated, removed })
 }
 
@@ -2936,6 +2998,17 @@ mod tests {
         assert_eq!(state.last_fingerprint.as_deref(), Some(""));
         drop(playing);
 
+        assert!(can_launch_cached(&joined));
+        std::fs::write(mine.join("mods/a.jar"), b"bad a").unwrap();
+        assert!(!can_launch_cached(&joined));
+        std::fs::write(joined.dir.join(PENDING), b"").unwrap();
+        // First manifest request fails, then the same Play attempt recovers.
+        Mock::given(path_regex("/manifest$"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&host)
+            .await;
         // Once it settles, the next sync brings what was left out.
         let settled = list(manifest(b"new", b"mod a"))
             .mount_as_scoped(&host)
@@ -2945,6 +3018,10 @@ mod tests {
             std::fs::read(mine.join("config/busy.toml")).unwrap(),
             b"new"
         );
+        assert!(can_launch_cached(&joined));
+        assert_eq!(std::fs::read(mine.join("mods/a.jar")).unwrap(), b"mod a");
+        std::fs::write(joined.dir.join(PENDING), b"").unwrap();
+        assert!(!can_launch_cached(&joined));
         drop(settled);
 
         // A mod that doesn't match is never skipped: the pack wouldn't work.
