@@ -987,14 +987,7 @@ pub async fn launch(
                     Err(elysium_core::Error::Cancelled) => {}
                     Err(e) if progress.check().is_ok() => {
                         let cached = elysium_core::sync::can_launch_cached(&instance);
-                        let detail = match e {
-                            elysium_core::Error::Io { path, .. } => format!(
-                                "Check disk space and close programs using {}.",
-                                path.file_name().unwrap_or_default().to_string_lossy()
-                            ),
-                            _ => "Check your connection and make sure the host has Elysium open."
-                                .to_string(),
-                        };
+                        let detail = elysium_core::sync::sync_error_detail(e);
                         let (warning, buttons) = if cached {
                             (
                                 "Your saved pack may be outdated.",

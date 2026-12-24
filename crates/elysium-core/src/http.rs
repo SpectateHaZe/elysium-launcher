@@ -253,10 +253,11 @@ impl Http {
         let mut retry = Retry::new(true);
         let mut reported = 0u64;
         let mut mismatches = 0;
+        let mut furthest = 0;
         loop {
-            let before = part.written;
             if let Err(e) = self.fetch_once(task, part, progress, &mut reported).await {
-                if part.written > before {
+                if part.written > furthest {
+                    furthest = part.written;
                     retry.reset();
                 }
                 retry.wait(e, progress).await?;

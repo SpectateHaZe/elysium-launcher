@@ -18,7 +18,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use base64::Engine;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
 
@@ -1260,14 +1260,31 @@ async fn handle(stream: &mut TcpStream, instances: &InstanceManager, hub: &CoopH
                 };
                 let mut file = tokio::fs::File::open(&path).await.at(&path)?;
                 let size = file.metadata().await.at(&path)?.len();
-                stream
-                    .write_all(
-                        format!("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n")
-                            .as_bytes(),
+                // The downloader resumes with a single open-ended byte range.
+                let offset = head
+                    .headers
+                    .get("range")
+                    .and_then(|h| {
+                        h.strip_prefix("bytes=")?
+                            .strip_suffix('-')?
+                            .parse::<u64>()
+                            .ok()
+                    })
+                    .filter(|&n| n < size);
+                let status = if let Some(n) = offset {
+                    file.seek(std::io::SeekFrom::Start(n)).await.at(&path)?;
+                    format!(
+                        "206 Partial Content\r\nContent-Range: bytes {n}-{}/{size}",
+                        size - 1
                     )
+                } else {
+                    "200 OK".to_owned()
+                };
+                let left = size - offset.unwrap_or(0);
+                stream.write_all(format!("HTTP/1.1 {status}\r\nAccept-Ranges: bytes\r\nContent-Type: application/octet-stream\r\nContent-Length: {left}\r\nConnection: close\r\n\r\n").as_bytes()).await.at("sync response")?;
+                tokio::io::copy(&mut file.take(left), stream)
                     .await
-                    .at("sync response")?;
-                tokio::io::copy(&mut file, stream).await.at(&path)?;
+                    .at(&path)?;
                 stream.shutdown().await.ok();
                 Ok(())
             }
@@ -1731,16 +1748,51 @@ pub fn is_synced(instance: &Instance) -> bool {
 
 const PENDING: &str = "sync-incomplete";
 
+/// Never expose the share token or signed URL in the launch dialog.
+pub fn sync_error_detail(e: Error) -> String {
+    let name = |url: &url::Url| query_param(url, "p").unwrap_or_else(|| "shared pack".into());
+    match e {
+        Error::Http(err) => {
+            let file = err.url().map(name).unwrap_or_else(|| "shared pack".into());
+            let cause = if let Some(status) = err.status() {
+                status.to_string()
+            } else if err.is_timeout() {
+                "connection timed out".into()
+            } else if err.is_connect() {
+                "could not connect to the host".into()
+            } else {
+                "transfer interrupted".into()
+            };
+            format!("Download failed for {file} ({cause}).")
+        }
+        Error::Io { path, source } => format!(
+            "File error for {} ({source})",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        ),
+        Error::Checksum { url, .. } => {
+            let file = url::Url::parse(&url)
+                .ok()
+                .as_ref()
+                .map(name)
+                .unwrap_or_else(|| "shared pack".into());
+            format!("{file} failed verification. Retry after the host finishes updating.")
+        }
+        other => other.to_string(),
+    }
+}
+
 /// Check only on failure, so normal launches never rehash the entire pack.
 pub fn can_launch_cached(instance: &Instance) -> bool {
-    if !matches!(instance.dir.join(PENDING).try_exists(), Ok(false)) {
+    // 0.1.27 created an empty marker even when no files had changed.
+    // Only a new interrupted install is known to be mid-commit.
+    if std::fs::read(instance.dir.join(PENDING)).is_ok_and(|v| !v.is_empty()) {
         return false;
     }
     let Ok(Some(state)) = fsutil::read_json::<SyncState>(&instance.dir.join(SYNC_FILE)) else {
         return false;
     };
     let game = instance.game_dir();
-    state.last_fingerprint.is_some()
+    (state.last_fingerprint.is_some() || !state.files.is_empty())
         && state
             .files
             .iter()
@@ -2070,23 +2122,12 @@ async fn sync_once(
     let last_sync = std::fs::metadata(&state_path)
         .and_then(|m| m.modified())
         .ok();
-    std::fs::write(&pending, b"").map_err(|source| Error::Io {
-        path: pending.clone(),
-        source,
-    })?;
-    let c = &instance.config;
-    if c.game_version != manifest.game_version
-        || c.loader != manifest.loader
-        || c.loader_version != manifest.loader_version
-    {
-        instances.update(id, |c| {
-            c.game_version = manifest.game_version.clone();
-            c.loader = manifest.loader;
-            c.loader_version = manifest.loader_version.clone();
-        })?;
-    }
-
     let game_dir = instance.game_dir();
+    // First imports already have an isolated instance and their own resume store.
+    let staging = instance.dir.join("sync-staging");
+    let updating = !state.files.is_empty() || state.last_fingerprint.is_some();
+    let download_dir = if updating { &staging } else { &game_dir };
+    let mut replacements = Vec::new();
     let mut public_tasks = Vec::new();
     let mut direct_tasks = Vec::new();
     let mut kept = std::collections::HashSet::new();
@@ -2111,9 +2152,21 @@ async fn sync_once(
                     || (!interrupted && unchanged)
                     || fsutil::sha1_file(&dest).is_ok_and(|h| h == f.sha1)
             });
-        if current {
+        // 0.1.27 could put a new JAR in place without saving its hash.
+        // Recover that work without downloading it again on a weak connection.
+        if current
+            || (interrupted
+                && synced != Some(&f.sha1)
+                && f.path.starts_with("mods/")
+                && fsutil::sha1_file(&dest).is_ok_and(|h| h == f.sha1))
+        {
             continue;
         }
+        let target = safe_join(download_dir, &f.path)?;
+        if updating {
+            replacements.push((target.clone(), dest));
+        }
+        let dest = target;
         let p: String = url::form_urlencoded::byte_serialize(f.path.as_bytes()).collect();
         let owner_url = format!("http://{addr}/v1/{}/file?p={p}", code.token);
         match &f.url {
@@ -2152,7 +2205,8 @@ async fn sync_once(
     }
     let mut skipped = Vec::new();
     if !direct_tasks.is_empty() {
-        let mods = game_dir.join("mods");
+        let mods = download_dir.join("mods");
+        let concurrency = concurrency.clamp(1, 2);
         let (needed, rest): (Vec<_>, Vec<_>) = direct_tasks
             .into_iter()
             .partition(|t| t.path.starts_with(&mods));
@@ -2177,6 +2231,49 @@ async fn sync_once(
         }
     }
 
+    progress.check()?;
+    // The owner's picture. `set_icon` checks it's a real image of sensible size.
+    if manifest.icon != state.icon {
+        match &manifest.icon {
+            Some(_) => {
+                let bytes = http
+                    .get_bytes(&format!("http://{addr}/v1/{}/icon", code.token))
+                    .await?;
+                instances.set_icon(id, &bytes)?;
+            }
+            None => {
+                instances.clear_icon(id)?;
+            }
+        }
+        state.icon = manifest.icon.clone();
+    }
+
+    progress.check()?;
+    std::fs::write(&pending, b"applying").map_err(|source| Error::Io {
+        path: pending.clone(),
+        source,
+    })?;
+    let c = &instance.config;
+    if c.game_version != manifest.game_version
+        || c.loader != manifest.loader
+        || c.loader_version != manifest.loader_version
+    {
+        instances.update(id, |c| {
+            c.game_version = manifest.game_version.clone();
+            c.loader = manifest.loader;
+            c.loader_version = manifest.loader_version.clone();
+        })?;
+    }
+
+    for (source, dest) in replacements {
+        if skipped.contains(&source) {
+            continue;
+        }
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).at(parent)?;
+        }
+        std::fs::rename(&source, &dest).at(&dest)?;
+    }
     // Files the owner removed. Files the player added themselves are left alone.
     let keep: std::collections::HashSet<&str> =
         manifest.files.iter().map(|f| f.path.as_str()).collect();
@@ -2228,28 +2325,12 @@ async fn sync_once(
     index.entries.extend(manifest.entries.iter().cloned());
     index.save(&instance)?;
 
-    // The owner's picture. `set_icon` checks it's a real image of sensible size.
-    if manifest.icon != state.icon {
-        match &manifest.icon {
-            Some(_) => {
-                let bytes = http
-                    .get_bytes(&format!("http://{addr}/v1/{}/icon", code.token))
-                    .await?;
-                instances.set_icon(id, &bytes)?;
-            }
-            None => {
-                instances.clear_icon(id)?;
-            }
-        }
-        state.icon = manifest.icon.clone();
-    }
-
     state.code = Some(code);
     state.files = manifest
         .files
         .iter()
         .filter(|f| syncable(&f.path))
-        .filter(|f| !safe_join(&game_dir, &f.path).is_ok_and(|p| skipped.contains(&p)))
+        .filter(|f| !safe_join(download_dir, &f.path).is_ok_and(|p| skipped.contains(&p)))
         .filter_map(|f| {
             // For a file the friend changed, what they last got from the owner is what
             // tells the next sync that it's theirs.
@@ -2273,6 +2354,9 @@ async fn sync_once(
         path: pending,
         source,
     })?;
+    if updating {
+        let _ = std::fs::remove_dir_all(&staging);
+    }
     Ok(SyncReport { updated, removed })
 }
 
@@ -2763,6 +2847,17 @@ mod tests {
         owner.set_icon(&pack.id, png).unwrap();
         let token = start_sharing(&pack).unwrap();
         let port = serve(owner.clone(), 0).await.unwrap();
+        let resumed = peer()
+            .get(format!(
+                "http://127.0.0.1:{port}/v1/{token}/file?p=mods%2Fa.jar"
+            ))
+            .header("Range", "bytes=2-")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resumed.status(), 206);
+        assert_eq!(resumed.headers()["content-range"], "bytes 2-4/5");
+        assert_eq!(resumed.bytes().await.unwrap().as_ref(), b"d a");
         let code = ShareCode {
             addrs: vec![format!("127.0.0.1:{port}")],
             token,
@@ -2998,6 +3093,34 @@ mod tests {
         assert_eq!(state.last_fingerprint.as_deref(), Some(""));
         drop(playing);
 
+        // A new mod finishes before the next file fails. The old pack must
+        // still run, and a retry should reuse the verified download.
+        let mut update = manifest(b"new", b"mod a");
+        update.files.push(file("mods/b.jar", b"mod b"));
+        update.files.push(file("config/unavailable.toml", b"later"));
+        let updating = list(update).mount_as_scoped(&host).await;
+        Mock::given(path_regex("/file$"))
+            .and(query_param("p", "mods/b.jar"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("mod b"))
+            .expect(1)
+            .mount(&host)
+            .await;
+        Mock::given(path_regex("/file$"))
+            .and(query_param("p", "config/unavailable.toml"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&host)
+            .await;
+        for _ in 0..2 {
+            let error = sync(&http, &friend, &id, 4, progress()).await.unwrap_err();
+            let msg = sync_error_detail(error);
+            assert!(
+                msg.contains("unavailable.toml") && msg.contains("403") && !msg.contains("/v1/")
+            );
+            assert!(!mine.join("mods/b.jar").exists());
+            assert!(joined.dir.join("sync-staging/mods/b.jar").exists());
+            assert!(can_launch_cached(&joined));
+        }
+        drop(updating);
         assert!(can_launch_cached(&joined));
         std::fs::write(mine.join("mods/a.jar"), b"bad a").unwrap();
         assert!(!can_launch_cached(&joined));
@@ -3021,6 +3144,8 @@ mod tests {
         assert!(can_launch_cached(&joined));
         assert_eq!(std::fs::read(mine.join("mods/a.jar")).unwrap(), b"mod a");
         std::fs::write(joined.dir.join(PENDING), b"").unwrap();
+        assert!(can_launch_cached(&joined));
+        std::fs::write(joined.dir.join(PENDING), b"applying").unwrap();
         assert!(!can_launch_cached(&joined));
         drop(settled);
 
