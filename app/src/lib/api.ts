@@ -584,6 +584,7 @@ export const api = {
   probeJava: (path: string) => invoke<JavaProbe>("probe_java", { path }),
   openFolder: (target: "instance" | "logs" | "data", id?: string) =>
     invoke<void>("open_folder", { target, id: id ?? null }),
+  showErrorLog: () => invoke<void>("show_error_log"),
   sessions: () => invoke<Record<string, SessionView>>("sessions"),
   logs: (id: string, after: number) => invoke<LogEntry[]>("logs", { id, after }),
   clearLogs: (id: string) => invoke<void>("clear_logs", { id }),

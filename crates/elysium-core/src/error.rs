@@ -53,6 +53,22 @@ pub enum Error {
 }
 
 impl Error {
+    /// The message with everything underneath it: "no such host" rather than just
+    /// "error sending request". For logs.
+    pub fn detail(&self) -> String {
+        let mut text = self.to_string();
+        let mut cause = std::error::Error::source(self);
+        while let Some(e) = cause {
+            let more = e.to_string();
+            if !text.contains(&more) {
+                text.push_str(": ");
+                text.push_str(&more);
+            }
+            cause = e.source();
+        }
+        text
+    }
+
     /// Whether the connection (or the server at the other end) failed, so trying again
     /// later can work.
     pub fn is_connection(&self) -> bool {

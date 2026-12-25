@@ -103,7 +103,11 @@ impl Retry {
         if give_up || !e.is_connection() {
             return Err(e);
         }
-        tracing::warn!(attempt = self.attempt, "connection problem, retrying: {e}");
+        tracing::warn!(
+            attempt = self.attempt,
+            "connection problem, retrying: {}",
+            e.detail()
+        );
         // A single blip is over before anyone could read a message about it.
         let _note = progress.filter(|_| self.attempt > 1).map(Progress::waiting);
         let until = Instant::now() + backoff(self.attempt);

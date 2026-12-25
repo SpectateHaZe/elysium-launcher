@@ -191,7 +191,7 @@
           if (j.state.kind === "failed") {
             guestSyncError = j.state.message;
             retryAt = Date.now() + 30_000;
-            if (!quiet) app.toast(j.state.message);
+            if (!quiet) app.jobFailed(j.state.message);
             return;
           }
           if (j.state.kind === "done") {

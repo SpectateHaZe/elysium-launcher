@@ -32,7 +32,9 @@ impl Progress {
 
     /// Starts a new stage and resets the counters.
     pub fn set_stage(&self, stage: impl Into<String>, total: u64) {
-        *self.stage.lock().unwrap_or_else(|e| e.into_inner()) = stage.into();
+        let stage = stage.into();
+        tracing::info!("{stage}");
+        *self.stage.lock().unwrap_or_else(|e| e.into_inner()) = stage;
         self.done.store(0, Ordering::Relaxed);
         self.total.store(total, Ordering::Relaxed);
     }

@@ -396,23 +396,58 @@ impl CurseForge {
     }
 
     pub async fn mods(&self, ids: &[u64]) -> Result<Vec<CfMod>> {
-        if ids.is_empty() {
-            return Ok(Vec::new());
+        self.batch("mods", "modIds", ids).await
+    }
+
+    /// Looks up many ids at once, leaving out ones CurseForge doesn't know.
+    ///
+    /// It answers 400 to the whole list when a single id is malformed, so a refused list
+    /// is halved until only the bad ids are left out.
+    async fn batch<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        field: &str,
+        ids: &[u64],
+    ) -> Result<Vec<T>> {
+        /// Refusals before concluding that the ids aren't what's wrong.
+        const MAX_REFUSED: u32 = 60;
+        let (mut valid, bad): (Vec<u64>, Vec<u64>) =
+            ids.iter().partition(|&&id| id > 0 && id <= i32::MAX as u64);
+        if !bad.is_empty() {
+            tracing::warn!("ignoring impossible CurseForge {field}: {bad:?}");
         }
-        let mut unique: Vec<u64> = ids.to_vec();
-        unique.sort_unstable();
-        unique.dedup();
+        valid.sort_unstable();
+        valid.dedup();
+        let mut queue: Vec<&[u64]> = valid.chunks(250).collect();
         let mut out = Vec::new();
-        for chunk in unique.chunks(250) {
-            let d: Data<Vec<CfMod>> = self
+        let mut refused = 0;
+        while let Some(chunk) = queue.pop() {
+            let mut body = serde_json::Map::new();
+            body.insert(field.to_owned(), json!(chunk));
+            let reply: Result<Data<Vec<T>>> = self
                 .send(
                     self.http
                         .client()
-                        .post(format!("{}/v1/mods", self.base))
-                        .json(&json!({ "modIds": chunk })),
+                        .post(format!("{}/v1/{path}", self.base))
+                        .json(&body),
                 )
-                .await?;
-            out.extend(d.data);
+                .await;
+            match reply {
+                Ok(d) => out.extend(d.data),
+                Err(Error::Http(e))
+                    if e.status() == Some(reqwest::StatusCode::BAD_REQUEST)
+                        && refused < MAX_REFUSED =>
+                {
+                    refused += 1;
+                    if let [id] = chunk {
+                        tracing::warn!("CurseForge refused {field} {id}, leaving it out");
+                    } else {
+                        let (left, right) = chunk.split_at(chunk.len() / 2);
+                        queue.extend([left, right]);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
         }
         Ok(out)
     }
@@ -485,25 +520,7 @@ impl CurseForge {
     }
 
     pub async fn files_by_id(&self, ids: &[u64]) -> Result<Vec<CfFile>> {
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut unique: Vec<u64> = ids.to_vec();
-        unique.sort_unstable();
-        unique.dedup();
-        let mut out = Vec::new();
-        for chunk in unique.chunks(250) {
-            let d: Data<Vec<CfFile>> = self
-                .send(
-                    self.http
-                        .client()
-                        .post(format!("{}/v1/mods/files", self.base))
-                        .json(&json!({ "fileIds": chunk })),
-                )
-                .await?;
-            out.extend(d.data);
-        }
-        Ok(out)
+        self.batch("mods/files", "fileIds", ids).await
     }
 
     pub async fn versions(
@@ -574,5 +591,44 @@ mod tests {
     #[test]
     fn no_key_no_client() {
         assert!(CurseForge::new(Http::new().unwrap(), "  ").is_none());
+    }
+
+    #[tokio::test]
+    async fn one_bad_id_does_not_lose_the_pack() {
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+        let server = MockServer::start().await;
+        // Like CurseForge: any malformed id fails the whole list.
+        Mock::given(path("/v1/mods/files"))
+            .respond_with(|r: &Request| {
+                let body: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+                let ids: Vec<u64> = serde_json::from_value(body["fileIds"].clone()).unwrap();
+                if ids.contains(&0) || ids.contains(&77) {
+                    return ResponseTemplate::new(400);
+                }
+                let files: Vec<_> = ids
+                    .iter()
+                    .map(|id| {
+                        json!({"id": id, "modId": 1, "displayName": "a", "fileName": "a.jar",
+                        "releaseType": 1, "fileDate": "2026-01-01T00:00:00Z", "fileLength": 1,
+                        "downloadUrl": null, "gameVersions": [], "hashes": [], "dependencies": []})
+                    })
+                    .collect();
+                ResponseTemplate::new(200).set_body_json(json!({ "data": files }))
+            })
+            .mount(&server)
+            .await;
+        let cf = CurseForge::with_base(Http::new().unwrap(), &server.uri(), "key").unwrap();
+        let ids: Vec<u64> = (0..300).chain([3_000_000_000]).collect();
+        let mut got: Vec<u64> = cf
+            .files_by_id(&ids)
+            .await
+            .unwrap()
+            .iter()
+            .map(|f| f.id)
+            .collect();
+        got.sort_unstable();
+        let expected: Vec<u64> = (1..300).filter(|id| *id != 77).collect();
+        assert_eq!(got, expected);
     }
 }

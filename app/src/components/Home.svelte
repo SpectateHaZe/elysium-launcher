@@ -395,6 +395,9 @@
             </div>
           {:else if status}
             <p class="subhead" class:error={phase === "failed" || phase === "crashed"}>{status}</p>
+            {#if phase === "failed"}
+              <button class="btn tonal state" onclick={() => app.showErrorLog()}>Show error log</button>
+            {/if}
           {:else if inst.pending_manual > 0}
             <div class="diagnosis" role="status">
               <p class="title-m">{inst.pending_manual} CurseForge {inst.pending_manual === 1 ? "mod needs" : "mods need"} a browser download</p>

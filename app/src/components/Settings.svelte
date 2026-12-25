@@ -42,7 +42,7 @@
       app.watchJob(job, (j) => {
         horizonBusy = false;
         void app.dismissJob(j.id);
-        if (j.state.kind === "failed") app.toast(j.state.message);
+        if (j.state.kind === "failed") app.jobFailed(j.state.message);
         else if (j.state.kind === "done") {
           horizonText = `${j.state.result as string}, up to date`;
           app.toast(`Horizon ${j.state.result as string} is installed`);
@@ -281,6 +281,9 @@
           <button class="btn tonal state" disabled={sharing} onclick={runShare}>{sharing ? "Working" : "Run now"}</button>
         </Row>
       {/if}
+    <Row title="Error log" description="If an install or launch fails, send this file to whoever is helping you. Your Windows user name and share codes are left out.">
+      <button class="btn outlined state" onclick={() => app.showErrorLog()}>Show</button>
+    </Row>
     <Row title="Data folder" description={app.dataDir}>
       <button class="btn outlined state" onclick={() => api.openFolder("data").catch((e) => app.toast(String(e)))}>Open</button>
     </Row>

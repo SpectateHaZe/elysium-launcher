@@ -240,7 +240,7 @@ pub async fn prepare(
     })
 }
 
-fn artifact_task(artifact: &crate::meta::Artifact, path: PathBuf) -> DownloadTask {
+pub(crate) fn artifact_task(artifact: &crate::meta::Artifact, path: PathBuf) -> DownloadTask {
     DownloadTask::new(&artifact.url, path)
         .sha1(artifact.sha1.clone())
         .size(artifact.size)

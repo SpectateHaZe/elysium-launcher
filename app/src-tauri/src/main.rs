@@ -3,6 +3,7 @@
 // Don't open a console window next to the app on Windows release builds.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod applog;
 mod commands;
 mod jobs;
 mod presence;
@@ -107,17 +108,12 @@ fn init_state() -> Result<AppState, String> {
 }
 
 fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "warn,elysium_core=info,elysium_launcher=info".into()),
-        )
-        .init();
+    applog::init();
 
     let state = match init_state() {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("Elysium Launcher couldn't start: {e}");
+            tracing::error!("Elysium Launcher couldn't start: {e}");
             std::process::exit(1);
         }
     };
@@ -227,6 +223,7 @@ fn main() {
             commands::discover_javas,
             commands::probe_java,
             commands::open_folder,
+            commands::show_error_log,
             commands::sessions,
             commands::logs,
             commands::clear_logs,

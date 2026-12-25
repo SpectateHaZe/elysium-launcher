@@ -87,6 +87,12 @@
         },
       },
       {
+        id: "act:log",
+        label: "Show error log",
+        icon: "description",
+        run: () => app.showErrorLog(),
+      },
+      {
         id: "act:data",
         label: "Open Elysium data folder",
         icon: "folder_open",

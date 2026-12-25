@@ -38,25 +38,39 @@ pub struct Jobs {
     jobs: Mutex<HashMap<u64, Job>>,
 }
 
+/// What a worker needs to report how its job ended.
+pub struct JobHandle {
+    title: String,
+    progress: Arc<Progress>,
+    state: Arc<Mutex<JobState>>,
+}
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl Jobs {
-    /// Registers a job and returns its id, progress and state handles.
-    pub fn start(&self, title: impl Into<String>) -> (u64, Arc<Progress>, Arc<Mutex<JobState>>) {
+    /// Registers a job and returns its id, progress and the handle to finish it with.
+    pub fn start(&self, title: impl Into<String>) -> (u64, Arc<Progress>, JobHandle) {
+        let title = title.into();
+        tracing::info!("job started: {title}");
         let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
         let progress = Arc::new(Progress::new());
         let state = Arc::new(Mutex::new(JobState::Running));
         lock(&self.jobs).insert(
             id,
             Job {
-                title: title.into(),
+                title: title.clone(),
                 progress: Arc::clone(&progress),
                 state: Arc::clone(&state),
             },
         );
-        (id, progress, state)
+        let handle = JobHandle {
+            title,
+            progress: Arc::clone(&progress),
+            state,
+        };
+        (id, progress, handle)
     }
 
     pub fn views(&self) -> Vec<JobView> {
@@ -96,22 +110,24 @@ impl Jobs {
 }
 
 /// Finishes a job from a result.
-pub fn finish<T: Serialize>(state: &Mutex<JobState>, result: elysium_core::Result<T>) {
-    *lock(state) = match result {
+pub fn finish<T: Serialize>(job: &JobHandle, result: elysium_core::Result<T>) {
+    match &result {
+        Ok(_) => tracing::info!("job finished: {}", job.title),
+        Err(elysium_core::Error::Cancelled) => tracing::info!("job cancelled: {}", job.title),
+        Err(e) => crate::applog::failure(&job.title, &job.progress.stage(), e),
+    }
+    *lock(&job.state) = match result {
         Ok(v) => JobState::Done {
             result: serde_json::to_value(v).unwrap_or(Value::Null),
         },
         Err(elysium_core::Error::Cancelled) => JobState::Failed {
             message: "Cancelled".into(),
         },
-        Err(e) if e.is_connection() => {
-            tracing::warn!("a download gave up: {e}");
-            JobState::Failed {
-                message: "The internet connection or the download server stopped responding. \
-                          Try again and it will continue with what's left."
-                    .into(),
-            }
-        }
+        Err(e) if e.is_connection() => JobState::Failed {
+            message: "The internet connection or the download server stopped responding. \
+                      Try again and it will continue with what's left."
+                .into(),
+        },
         Err(e) => JobState::Failed {
             message: e.to_string(),
         },

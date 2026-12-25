@@ -301,6 +301,15 @@ class AppState {
     this.#snackTimer = setTimeout(() => (this.snack = null), action ? 8000 : 4000);
   }
 
+  /** Says why a job failed, with a way to see the details unless the player cancelled it. */
+  jobFailed(message: string) {
+    this.toast(message, message === "Cancelled" ? undefined : { label: "Show error log", run: () => this.showErrorLog() });
+  }
+
+  showErrorLog() {
+    void api.showErrorLog().catch((e) => this.toast(errorText(e)));
+  }
+
   select(id: string) {
     this.selectedId = id;
   }

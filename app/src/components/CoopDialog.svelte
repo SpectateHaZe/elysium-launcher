@@ -195,7 +195,7 @@
       const job = await api.syncNow(inst.id);
       app.watchJob(job, (j) => {
         void app.dismissJob(j.id);
-        if (j.state.kind === "failed") app.toast(j.state.message);
+        if (j.state.kind === "failed") app.jobFailed(j.state.message);
         else if (j.state.kind === "done") {
           const r = j.state.result as { updated: number; removed: number };
           void app.refreshInstances();
@@ -224,7 +224,7 @@
       app.watchJob(job, (j) => {
         void app.dismissJob(j.id);
         if (j.state.kind === "failed") {
-          app.toast(j.state.message);
+          app.jobFailed(j.state.message);
         } else if (j.state.kind === "done") {
           const res = j.state.result as PackImport;
           void app.refreshInstances().then(() => {

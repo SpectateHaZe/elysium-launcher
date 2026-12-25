@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::Value;
@@ -17,7 +18,7 @@ use crate::fsutil;
 use crate::http::{DownloadTask, Http, Verify};
 use crate::install::{self, InstallOptions};
 use crate::instance::{Instance, ModLoader};
-use crate::meta::version::maven_path;
+use crate::meta::version::{Artifact, Library, maven_path};
 use crate::paths::Paths;
 use crate::progress::Progress;
 
@@ -372,7 +373,7 @@ async fn install_forge_like(
         e => e,
     })?;
 
-    let kind = {
+    let (kind, libraries) = {
         let file = std::fs::File::open(&jar).at(&jar)?;
         let mut archive = zip::ZipArchive::new(file).map_err(|source| Error::Zip {
             path: jar.clone(),
@@ -416,7 +417,17 @@ async fn install_forge_like(
             }
             InstallerKind::Processors { .. } => {}
         }
-        kind
+        let mut libraries = Vec::new();
+        if matches!(kind, InstallerKind::Processors { .. }) {
+            libraries = installer_libraries(&profile);
+            if let Some(name) = profile.get("json").and_then(Value::as_str) {
+                let data = zip_entry(&mut archive, &jar, name.trim_start_matches('/'))?;
+                if let Ok(version) = serde_json::from_slice(&data) {
+                    libraries.extend(installer_libraries(&version));
+                }
+            }
+        }
+        (kind, libraries)
     };
 
     match kind {
@@ -425,8 +436,9 @@ async fn install_forge_like(
             // The installer needs the vanilla game in place and a Java to run with.
             let vanilla =
                 install::install_version(paths, http, mc, options, Arc::clone(&progress)).await?;
+            fetch_for_installer(paths, http, loader, mc, libraries, options, &progress).await?;
             progress.set_stage(format!("Running the {} installer", loader.name()), 0);
-            run_installer(paths, loader, mc, &vanilla.java, &jar).await?;
+            run_installer(paths, loader, mc, &vanilla.java, &jar, &progress).await?;
             if !paths.version_json(&id).exists() {
                 return Err(Error::Invalid(format!(
                     "the {} installer finished but {id} wasn't created",
@@ -466,6 +478,75 @@ fn extract_maven_dir(
     Ok(())
 }
 
+/// The libraries an installer profile or its version file lists. One it embeds has no URL.
+fn installer_libraries(json: &Value) -> Vec<Library> {
+    json.get("libraries")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|l| serde_json::from_value(l.clone()).ok())
+        .collect()
+}
+
+/// Files for the installer to find on its classpath, laid out the way it looks for them.
+fn installer_extras(paths: &Paths) -> PathBuf {
+    paths.meta_dir().join("installer-files")
+}
+
+/// Downloads what the installer would otherwise fetch itself. It gives up on the first
+/// dropped connection, and some PCs don't let Java online at all.
+async fn fetch_for_installer(
+    paths: &Paths,
+    http: &Http,
+    loader: ModLoader,
+    mc: &str,
+    libraries: Vec<Library>,
+    options: &InstallOptions,
+    progress: &Arc<Progress>,
+) -> Result<()> {
+    progress.set_stage(format!("Downloading {} files", loader.name()), 0);
+    let mut tasks = Vec::new();
+    for (rel, artifact) in libraries.iter().filter_map(Library::artifact) {
+        // Without a checksum the installer can't tell our copy is good and fetches its own.
+        if !artifact.url.is_empty() && artifact.sha1.is_some() {
+            let path = crate::java::safe_join(&paths.libraries_dir(), &rel)?;
+            tasks.push(install::artifact_task(&artifact, path));
+        }
+    }
+    let version: Option<Value> = fsutil::read_json(&paths.version_json(mc))?;
+    if let Some(mappings) = version
+        .and_then(|v| v.pointer("/downloads/client_mappings").cloned())
+        .and_then(|m| serde_json::from_value::<Artifact>(m).ok())
+    {
+        let path =
+            installer_extras(paths).join(format!("maven/minecraft/{mc}/client_mappings.txt"));
+        tasks.push(install::artifact_task(&mappings, path));
+    }
+    // The installer has other places to look when a file is gone from its address.
+    http.download_all_but(
+        tasks,
+        options.concurrency,
+        Verify::Hash,
+        Arc::clone(progress),
+        |e| matches!(e, Error::Http(_)) && !e.is_connection(),
+    )
+    .await
+    .map(|_| ())
+}
+
+/// Whether the installer's output blames the connection, so running it again can help.
+fn blames_connection(output: &str) -> bool {
+    let output = output.to_ascii_lowercase();
+    [
+        "failed to download",
+        "download failed",
+        "java.net.",
+        "javax.net.ssl.",
+    ]
+    .iter()
+    .any(|s| output.contains(s))
+}
+
 /// Runs a Forge/NeoForge installer headless against the launcher's data folder, which
 /// uses the same `versions/` + `libraries/` layout as the official launcher.
 async fn run_installer(
@@ -474,6 +555,7 @@ async fn run_installer(
     mc: &str,
     java: &Path,
     jar: &Path,
+    progress: &Progress,
 ) -> Result<()> {
     let profiles = paths.root().join("launcher_profiles.json");
     if !profiles.exists() {
@@ -486,38 +568,63 @@ async fn run_installer(
     } else {
         "--installClient"
     };
-    let mut cmd = tokio::process::Command::new(java);
-    cmd.arg("-jar")
-        .arg(jar)
-        .arg(flag)
-        .arg(paths.root())
-        .current_dir(paths.meta_dir())
-        .stdin(std::process::Stdio::null())
-        .kill_on_drop(true);
-    crate::launch::hide_console(&mut cmd);
-    let out = cmd.output().await.at(java)?;
-    if out.status.success() {
-        return Ok(());
+    let classpath = std::env::join_paths([jar, &installer_extras(paths)])
+        .map_err(|e| Error::Invalid(format!("can't run the installer from this folder: {e}")))?;
+    let mut tries = 3;
+    loop {
+        tries -= 1;
+        let mut cmd = tokio::process::Command::new(java);
+        cmd.arg("-cp")
+            .arg(&classpath)
+            .arg("net.minecraftforge.installer.SimpleInstaller")
+            .arg(flag)
+            .arg(paths.root())
+            .current_dir(paths.meta_dir())
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true);
+        crate::launch::hide_console(&mut cmd);
+        let run = cmd.output();
+        tokio::pin!(run);
+        let out = loop {
+            tokio::select! {
+                r = &mut run => break r.at(java)?,
+                _ = tokio::time::sleep(Duration::from_millis(200)) => progress.check()?,
+            }
+        };
+        if out.status.success() {
+            return Ok(());
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        tracing::error!(
+            "the {} installer failed ({})\n--- output ---\n{}\n--- errors ---\n{}\n---",
+            loader.name(),
+            out.status,
+            last_lines(&stdout, 60, "\n"),
+            last_lines(&stderr, 60, "\n"),
+        );
+        if tries > 0 && (blames_connection(&stdout) || blames_connection(&stderr)) {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            continue;
+        }
+        let source = if stderr.trim().is_empty() {
+            stdout
+        } else {
+            stderr
+        };
+        return Err(Error::Invalid(format!(
+            "the {} installer failed ({}): {}",
+            loader.name(),
+            out.status,
+            last_lines(&source, 6, " | ")
+        )));
     }
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let source = if !stderr.trim().is_empty() {
-        stderr
-    } else {
-        stdout
-    };
-    let tail: Vec<&str> = source
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .rev()
-        .take(6)
-        .collect();
-    Err(Error::Invalid(format!(
-        "the {} installer failed ({}): {}",
-        loader.name(),
-        out.status,
-        tail.into_iter().rev().collect::<Vec<_>>().join(" | ")
-    )))
+}
+
+/// The last `n` lines that aren't blank.
+fn last_lines(text: &str, n: usize, separator: &str) -> String {
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    lines[lines.len().saturating_sub(n)..].join(separator)
 }
 
 #[cfg(test)]

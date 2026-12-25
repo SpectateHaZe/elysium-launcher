@@ -40,7 +40,7 @@ export async function installProject(
         pending.delete(key(hit));
         void app.dismissJob(j.id);
         if (j.state.kind === "failed") {
-          app.toast(j.state.message);
+          app.jobFailed(j.state.message);
           resolve(false);
           return;
         }
@@ -82,7 +82,7 @@ async function installModpack(hit: ProjectHit, versionId: string | null) {
       pending.delete(key(hit));
       void app.dismissJob(j.id);
       if (j.state.kind === "failed") {
-        app.toast(j.state.message);
+        app.jobFailed(j.state.message);
         return;
       }
       if (j.state.kind !== "done") return;
@@ -112,7 +112,7 @@ export async function importPackFile(path?: string) {
   app.dialog = null;
   app.watchJob(job, (j) => {
     void app.dismissJob(j.id);
-    if (j.state.kind === "failed") app.toast(j.state.message);
+    if (j.state.kind === "failed") app.jobFailed(j.state.message);
     else if (j.state.kind === "done") void finishPackImport(j.state.result as PackImport, "The pack");
   });
   return true;

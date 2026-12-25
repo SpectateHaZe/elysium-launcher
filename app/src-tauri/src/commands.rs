@@ -668,6 +668,16 @@ pub fn open_folder(
     open::that_detached(&path).map_err(|e| format!("Couldn't open {}: {e}", path.display()))
 }
 
+/// Shows Elysium's own log in Explorer, ready to send to someone.
+#[tauri::command]
+pub fn show_error_log(state: State<'_, AppState>) -> CmdResult<()> {
+    let path = crate::applog::file(&state.paths);
+    if !path.exists() {
+        return Err("There's no error log yet".into());
+    }
+    crate::applog::reveal(&path).map_err(err)
+}
+
 #[tauri::command]
 pub async fn instance_overview(
     app: AppHandle,
@@ -987,6 +997,7 @@ pub async fn launch(
                     Err(elysium_core::Error::Cancelled) => {}
                     Err(e) if progress.check().is_ok() => {
                         let cached = elysium_core::sync::can_launch_cached(&instance);
+                        crate::applog::failure("Pack sync", &progress.stage(), &e);
                         let detail = elysium_core::sync::sync_error_detail(e);
                         let (warning, buttons) = if cached {
                             (
@@ -1110,6 +1121,7 @@ pub async fn launch(
                     set_phase(Phase::Stopped);
                 }
                 Err(e) => {
+                    crate::applog::failure(&what, &progress.stage(), &e);
                     push(LogLine::launcher(
                         LogLevel::Error,
                         format!("Launch failed: {e}"),
@@ -1191,6 +1203,7 @@ pub async fn launch(
                 return;
             }
             Err(e) => {
+                crate::applog::failure(&what, &progress.stage(), &e);
                 push(LogLine::launcher(
                     LogLevel::Error,
                     format!("Launch failed: {e}"),
