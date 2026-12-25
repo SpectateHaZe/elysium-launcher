@@ -160,6 +160,7 @@ impl ContentService {
         })?;
         let (loader, loader_version) = loader_from_deps(&index.dependencies);
         let instance = instances.create_with(&index.name, mc, loader, loader_version)?;
+        resume::begin(&instance)?;
         let instance = instances.update(&instance.id, |c| {
             c.pack = Some(origin.unwrap_or(PackOrigin {
                 source: "file".into(),
@@ -260,7 +261,7 @@ impl ContentService {
             resume::discard(instances, &instance, &e);
             return Err(e);
         }
-        resume::clear(instances);
+        resume::finish(instances, &instance)?;
         Ok(PackImport {
             instance_id: instance.id,
             manual: Vec::new(),
@@ -395,6 +396,7 @@ impl ContentService {
         let file_ids: Vec<u64> = manifest_files.iter().map(|&(_, fid)| fid).collect();
 
         let instance = instances.create_with(&name, mc, loader, loader_version)?;
+        resume::begin(&instance)?;
         let instance = instances.update(&instance.id, |c| {
             c.pack = Some(origin.unwrap_or(PackOrigin {
                 source: "file".into(),
@@ -707,7 +709,7 @@ impl ContentService {
         .await;
         match result {
             Ok(manual) => {
-                resume::clear(instances);
+                resume::finish(instances, &instance)?;
                 Ok(PackImport {
                     instance_id: instance.id,
                     manual,

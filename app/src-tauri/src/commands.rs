@@ -1346,9 +1346,10 @@ pub async fn launch(
 }
 
 pub fn any_active(state: &AppState) -> bool {
-    lock(&state.sessions)
-        .values()
-        .any(|s| s.phase().is_active())
+    state.jobs.any_running()
+        || lock(&state.sessions)
+            .values()
+            .any(|s| s.phase().is_active())
 }
 
 // ---------------------------------------------------------------------------

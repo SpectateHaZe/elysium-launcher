@@ -75,6 +75,24 @@ fn game_dir(cmd: &[OsString]) -> Option<PathBuf> {
     cmd.get(at + 1).map(PathBuf::from)
 }
 
+/// Whether process `pid` exists and is an Elysium Launcher.
+pub fn elysium_is_running(pid: u32) -> bool {
+    let pid = Pid::from_u32(pid);
+    System::new().is_ok_and(|mut sys| {
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[pid]),
+            true,
+            ProcessRefreshKind::nothing().without_tasks(),
+        );
+        sys.process(pid).is_some_and(|p| {
+            p.name()
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .contains("elysium")
+        })
+    })
+}
+
 /// Total physical memory in MB, or 0 if it can't be read.
 pub fn total_memory_mb() -> u64 {
     match sysinfo::System::new() {

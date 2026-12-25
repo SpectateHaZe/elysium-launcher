@@ -3,7 +3,7 @@
   import { updater } from "../lib/updater.svelte";
 </script>
 
-{#if updater.available && !app.serverId}
+{#if updater.available && !app.serverId && !app.jobs.some((j) => j.state.kind === "running")}
   <div class="banner" role="status">
     <span class="icon">system_update_alt</span>
     <div class="text">

@@ -187,6 +187,9 @@ impl InstanceManager {
             if !entry.file_type().at(entry.path())?.is_dir() {
                 continue;
             }
+            if entry.path().join(crate::resume::INSTALLING).is_file() {
+                continue;
+            }
             let id = entry.file_name().to_string_lossy().into_owned();
             match self.get(&id) {
                 Ok(instance) => out.push(instance),

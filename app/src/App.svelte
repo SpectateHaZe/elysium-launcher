@@ -347,8 +347,8 @@
     <MsaDialog />
   {:else if app.dialog === "quit"}
     <ConfirmDialog
-      title="Quit while Minecraft is running?"
-      body="The game keeps running, but this session's playtime won't be counted and any download in progress stops."
+      title={app.jobs.some((j) => j.state.kind === "running") ? "Quit while something is installing?" : "Quit while Minecraft is running?"}
+      body={app.jobs.some((j) => j.state.kind === "running") ? "The install stops and you'll have to start it again. Files that finished downloading are kept." : "The game keeps running, but this session's playtime won't be counted and any download in progress stops."}
       confirm="Quit launcher"
       onconfirm={() => api.quit()}
       oncancel={() => (app.dialog = null)}

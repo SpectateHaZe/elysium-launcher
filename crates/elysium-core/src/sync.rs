@@ -1220,7 +1220,16 @@ async fn handle(stream: &mut TcpStream, instances: &InstanceManager, hub: &CoopH
         return respond(stream, 404, "text/plain", b"not found").await;
     }
     let token = segs[1];
-    let Some(auth) = find_by_token(instances, token) else {
+    let mut auth = find_by_token(instances, token);
+    // Windows refuses reads of a settings file for a moment while it's being replaced.
+    for _ in 0..3 {
+        if auth.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        auth = find_by_token(instances, token);
+    }
+    let Some(auth) = auth else {
         return respond(stream, 404, "text/plain", b"this pack isn't shared anymore").await;
     };
 
@@ -2018,6 +2027,7 @@ pub async fn join_with_actor(
         manifest.loader,
         manifest.loader_version.clone(),
     )?;
+    crate::resume::begin(&instance)?;
     let instance = instances.update(&instance.id, |c| {
         c.pack = Some(PackOrigin {
             source: source_tag.into(),
@@ -2038,7 +2048,7 @@ pub async fn join_with_actor(
         crate::resume::discard(instances, &instance, &e);
         return Err(e);
     }
-    crate::resume::clear(instances);
+    crate::resume::finish(instances, &instance)?;
     Ok(instance.id)
 }
 
@@ -2210,10 +2220,12 @@ async fn sync_once(
         let (needed, rest): (Vec<_>, Vec<_>) = direct_tasks
             .into_iter()
             .partition(|t| t.path.starts_with(&mods));
-        http.download_all(needed, concurrency, Verify::Hash, Arc::clone(&progress))
+        let owner = http.direct();
+        owner
+            .download_all(needed, concurrency, Verify::Hash, Arc::clone(&progress))
             .await?;
         // Everything else is fetched before starting over, so a new try has little left.
-        skipped = http
+        skipped = owner
             .download_all_but(
                 rest,
                 concurrency,
@@ -2237,6 +2249,7 @@ async fn sync_once(
         match &manifest.icon {
             Some(_) => {
                 let bytes = http
+                    .direct()
                     .get_bytes(&format!("http://{addr}/v1/{}/icon", code.token))
                     .await?;
                 instances.set_icon(id, &bytes)?;
@@ -3020,6 +3033,41 @@ mod tests {
             url: None,
             icon_url: None,
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn joining_ignores_the_system_proxy() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
+        let proxy = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&proxy)
+            .await;
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let owner = InstanceManager::new(a.path());
+        let pack = owner.create("Pack", "1.21.1").unwrap();
+        for (file, text) in [("mods/a.jar", "mod"), ("config/a.toml", "config")] {
+            let path = pack.game_dir().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let token = start_sharing(&pack).unwrap();
+        let port = serve(owner, 0).await.unwrap();
+        let code = ShareCode {
+            addrs: vec![format!("127.0.0.1:{port}")],
+            token,
+            name: "Pack".into(),
+            role: ShareRole::ReadOnly,
+        }
+        .encode();
+        let friend = InstanceManager::new(b.path());
+        let http = Http::with_proxy(&proxy.uri());
+        let id = join(&http, &friend, &code, 4, Arc::new(Progress::new()))
+            .await
+            .unwrap();
+        let game = friend.get(&id).unwrap().game_dir();
+        assert_eq!(std::fs::read(game.join("mods/a.jar")).unwrap(), b"mod");
+        assert!(game.join("config/a.toml").is_file());
     }
 
     #[tokio::test]

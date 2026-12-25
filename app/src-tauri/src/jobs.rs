@@ -92,6 +92,12 @@ impl Jobs {
         v
     }
 
+    pub fn any_running(&self) -> bool {
+        lock(&self.jobs)
+            .values()
+            .any(|j| matches!(*lock(&j.state), JobState::Running))
+    }
+
     pub fn cancel(&self, id: u64) {
         if let Some(j) = lock(&self.jobs).get(&id) {
             j.progress.cancel();
@@ -128,6 +134,17 @@ pub fn finish<T: Serialize>(job: &JobHandle, result: elysium_core::Result<T>) {
                       Try again and it will continue with what's left."
                 .into(),
         },
+        // Links to a friend's PC hold their address and share code.
+        Err(e @ elysium_core::Error::Http(_))
+            if e.to_string().contains("/v1/") && !e.to_string().contains("https://") =>
+        {
+            JobState::Failed {
+                message: format!(
+                    "{} Make sure your friend's Elysium is open, then try again.",
+                    elysium_core::sync::sync_error_detail(e)
+                ),
+            }
+        }
         Err(e) => JobState::Failed {
             message: e.to_string(),
         },

@@ -90,9 +90,11 @@ fn init_state() -> Result<AppState, String> {
         tracing::warn!("accounts unreadable: {e}");
         AccountStore::default()
     });
+    let instances = InstanceManager::new(paths.instances_dir());
+    elysium_core::resume::sweep(&instances);
     Ok(AppState {
         http: Http::new().map_err(|e| e.to_string())?,
-        instances: InstanceManager::new(paths.instances_dir()),
+        instances,
         presence: crate::presence::Presence::new(settings.discord_presence),
         settings: Mutex::new(settings),
         accounts: Mutex::new(accounts),

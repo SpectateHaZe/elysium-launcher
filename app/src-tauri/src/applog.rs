@@ -130,7 +130,38 @@ pub fn failure(what: &str, stage: &str, e: &elysium_core::Error) {
     tauri::async_runtime::spawn(check_servers());
 }
 
+/// The proxy set in Windows, which VPNs and unblocking tools change and may leave behind.
+#[cfg(windows)]
+fn system_proxy() -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let out = std::process::Command::new("reg")
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let found: Vec<String> = text
+        .lines()
+        .filter(|l| {
+            ["ProxyEnable", "ProxyServer", "AutoConfigURL"]
+                .iter()
+                .any(|k| l.trim_start().starts_with(k))
+        })
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect();
+    (!found.is_empty()).then(|| found.join(", "))
+}
+
 async fn check_servers() {
+    #[cfg(windows)]
+    tracing::info!(
+        "Windows proxy: {}",
+        system_proxy().unwrap_or_else(|| "none".into())
+    );
     const SERVERS: [&str; 6] = [
         "https://maven.neoforged.net/releases/",
         "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json",

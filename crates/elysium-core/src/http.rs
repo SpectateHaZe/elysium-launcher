@@ -67,6 +67,8 @@ pub enum Verify {
 #[derive(Debug, Clone)]
 pub struct Http {
     client: reqwest::Client,
+    /// Ignores the system's proxy.
+    direct: reqwest::Client,
     patient: bool,
 }
 
@@ -146,16 +148,38 @@ impl Part {
 
 impl Http {
     pub fn new() -> Result<Self> {
-        let client = reqwest::Client::builder()
-            .user_agent(USER_AGENT)
-            .connect_timeout(Duration::from_secs(15))
-            // A dropped connection often just goes silent; notice that reasonably soon.
-            .read_timeout(Duration::from_secs(30))
-            .build()?;
+        let builder = || {
+            reqwest::Client::builder()
+                .user_agent(USER_AGENT)
+                .connect_timeout(Duration::from_secs(15))
+                // A dropped connection often just goes silent; notice that reasonably soon.
+                .read_timeout(Duration::from_secs(30))
+        };
         Ok(Self {
-            client,
+            client: builder().build()?,
+            direct: builder().no_proxy().build()?,
             patient: false,
         })
+    }
+
+    /// The same client without the system's proxy, for reaching a friend's PC: proxies
+    /// set by VPNs and the like often can't, or answer in its place.
+    pub fn direct(&self) -> Self {
+        Self {
+            client: self.direct.clone(),
+            ..self.clone()
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_proxy(proxy: &str) -> Self {
+        Self {
+            client: reqwest::Client::builder()
+                .proxy(reqwest::Proxy::all(proxy).unwrap())
+                .build()
+                .unwrap(),
+            ..Self::new().unwrap()
+        }
     }
 
     /// The same client, but lookups also wait out a dropped connection, the way file
