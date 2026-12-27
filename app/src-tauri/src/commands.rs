@@ -1656,18 +1656,21 @@ static SERVING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 pub async fn ensure_sync_server(
     instances: InstanceManager,
     hub: Arc<elysium_core::sync::CoopHub>,
+    resuming: bool,
 ) -> CmdResult<()> {
     use std::sync::atomic::Ordering;
     if SERVING.swap(true, Ordering::SeqCst) {
         return Ok(());
     }
-    elysium_core::sync::serve_with_hub(instances, elysium_core::sync::PORT, hub)
+    elysium_core::sync::serve_with_hub(instances.clone(), elysium_core::sync::PORT, hub)
         .await
         .map(|_| ())
         .map_err(|e| {
             SERVING.store(false, Ordering::SeqCst);
             err(e)
-        })
+        })?;
+    tauri::async_runtime::spawn(elysium_core::sync::maintain_sharing(instances, resuming));
+    Ok(())
 }
 
 #[derive(Debug, Serialize)]
@@ -1683,7 +1686,9 @@ pub async fn share_start(state: State<'_, AppState>, id: String) -> CmdResult<Sh
     let inst = state.instances.get(&id).map_err(err)?;
     let was_shared = elysium_core::sync::is_read_only_shared(&inst);
     let token = elysium_core::sync::start_sharing(&inst).map_err(err)?;
-    if let Err(e) = ensure_sync_server(state.instances.clone(), Arc::clone(&state.coop_hub)).await {
+    if let Err(e) =
+        ensure_sync_server(state.instances.clone(), Arc::clone(&state.coop_hub), false).await
+    {
         if !was_shared {
             let _ = elysium_core::sync::stop_sharing(&inst);
         }
@@ -1771,7 +1776,7 @@ pub async fn coop_host_status(state: State<'_, AppState>, id: String) -> CmdResu
             events,
         });
     };
-    ensure_sync_server(state.instances.clone(), Arc::clone(&state.coop_hub)).await?;
+    ensure_sync_server(state.instances.clone(), Arc::clone(&state.coop_hub), false).await?;
     let reach = cached_reach(&state.http, false).await;
     let addrs = combine_addrs(&reach, cfg.custom_addr.as_deref());
     let code = if addrs.is_empty() {
@@ -1810,7 +1815,9 @@ pub async fn coop_start(
     let was_coop = elysium_core::sync::is_coop_host(&inst);
     let token =
         elysium_core::sync::start_coop(&inst, permissions, custom_addr.as_deref()).map_err(err)?;
-    if let Err(e) = ensure_sync_server(state.instances.clone(), Arc::clone(&state.coop_hub)).await {
+    if let Err(e) =
+        ensure_sync_server(state.instances.clone(), Arc::clone(&state.coop_hub), false).await
+    {
         if !was_coop {
             let _ = elysium_core::sync::stop_coop(&inst);
         }

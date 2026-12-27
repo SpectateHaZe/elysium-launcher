@@ -951,42 +951,103 @@ pub struct Reach {
     pub opened: bool,
 }
 
+/// Restore the same TCP mapping used when the share code was created. Keep
+/// discovery and SOAP calls bounded even if the router stops responding.
+async fn map_port(lan: IpAddr) -> Option<IpAddr> {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        let mut options = igd_next::SearchOptions::default();
+        // Use the same interface for discovery and forwarding. On Windows the
+        // wildcard bind can miss the router's unicast reply to multicast SSDP.
+        options.bind_addr = SocketAddr::new(lan, 0);
+        options.timeout = Some(Duration::from_secs(5));
+        let gateway = igd_next::aio::tokio::search_gateway(options).await.ok()?;
+        let local = SocketAddr::new(lan, PORT);
+        let proto = igd_next::PortMappingProtocol::TCP;
+        // Prefer a lease that expires when the launcher stops renewing it.
+        match gateway
+            .add_port(proto, PORT, local, 24 * 3600, "Elysium pack sync")
+            .await
+        {
+            Ok(()) => {}
+            Err(igd_next::AddPortError::OnlyPermanentLeasesSupported) => {
+                gateway
+                    .add_port(proto, PORT, local, 0, "Elysium pack sync")
+                    .await
+                    .ok()?;
+            }
+            Err(_) => return None,
+        }
+        gateway
+            .get_external_ip()
+            .await
+            .ok()
+            .filter(|ip| is_public(*ip))
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// On restart there is no Share dialog to open the router port. New shares
+/// already do so in reach(). Recheck saved shares before each renewal, since
+/// the listener stays up even after the user stops sharing the last pack.
+pub async fn maintain_sharing(instances: InstanceManager, resuming: bool) {
+    let mut delay = if resuming {
+        Duration::ZERO
+    } else {
+        RENEW_INTERVAL
+    };
+    let mut previous = None;
+    loop {
+        tokio::time::sleep(delay).await;
+        let status = refresh_shares(&instances, async || match local_ip() {
+            Some(lan) => map_port(lan).await.is_some(),
+            None => false,
+        })
+        .await;
+        if status != previous {
+            match status {
+                Some(true) => {
+                    tracing::info!("Pack sharing: router mapping confirmed for TCP {PORT}")
+                }
+                Some(false) => tracing::warn!(
+                    "Pack sharing: automatic forwarding of TCP {PORT} unconfirmed, will retry"
+                ),
+                None => {}
+            }
+            previous = status;
+        }
+        delay = match status {
+            Some(false) if delay != RETRY_INTERVAL => RETRY_INTERVAL,
+            _ => RENEW_INTERVAL,
+        };
+    }
+}
+
+const RENEW_INTERVAL: Duration = Duration::from_secs(600);
+const RETRY_INTERVAL: Duration = Duration::from_secs(30);
+
+async fn refresh_shares(
+    instances: &InstanceManager,
+    refresh: impl AsyncFnOnce() -> bool,
+) -> Option<bool> {
+    if instances.list().ok()?.iter().any(is_shared) {
+        Some(refresh().await)
+    } else {
+        None
+    }
+}
+
 /// Works out the addresses friends can use, asking the router to open [`PORT`] if it can.
 pub async fn reach(http: &Http) -> Reach {
     let lan = local_ip();
     let mut addrs = Vec::new();
     let mut opened = false;
     if let Some(lan) = lan
-        && let Ok(Ok(gateway)) = tokio::time::timeout(
-            Duration::from_secs(6),
-            igd_next::aio::tokio::search_gateway({
-                let mut o = igd_next::SearchOptions::default();
-                o.timeout = Some(Duration::from_secs(5));
-                o
-            }),
-        )
-        .await
+        && let Some(ip) = map_port(lan).await
     {
-        let local = SocketAddr::new(lan, PORT);
-        let proto = igd_next::PortMappingProtocol::TCP;
-        // Some routers refuse permanent mappings, so fall back to a long lease.
-        let mapped = gateway
-            .add_port(proto, PORT, local, 0, "Elysium pack sync")
-            .await
-            .is_ok()
-            || gateway
-                .add_port(proto, PORT, local, 7 * 24 * 3600, "Elysium pack sync")
-                .await
-                .is_ok();
-        // Behind carrier NAT the router's "external" address is itself private: friends
-        // can't reach it, so don't claim the port is open.
-        if mapped
-            && let Ok(ip) = gateway.get_external_ip().await
-            && is_public(ip)
-        {
-            addrs.push(SocketAddr::new(ip, PORT).to_string());
-            opened = true;
-        }
+        addrs.push(SocketAddr::new(ip, PORT).to_string());
+        opened = true;
     }
     if !opened
         && let Ok(ip) = http.get_bytes("https://api.ipify.org").await
@@ -2753,6 +2814,30 @@ pub async fn coop_toggle_content(instance: &Instance, file: &str, enabled: bool)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn restart_renews_saved_shares_without_rotating_the_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = InstanceManager::new(dir.path());
+        let pack = owner.create("Pack", "1.21.1").unwrap();
+        let token = start_sharing(&pack).unwrap();
+        let restarted = InstanceManager::new(dir.path());
+        assert_eq!(
+            refresh_shares(&restarted, async || false).await,
+            Some(false)
+        );
+        assert_eq!(refresh_shares(&restarted, async || true).await, Some(true));
+        assert_eq!(read_share_state(&pack).unwrap().token, token);
+        let coop = start_coop(&pack, CoopPermissions::default(), None).unwrap();
+        stop_sharing(&pack).unwrap();
+        assert_eq!(refresh_shares(&restarted, async || true).await, Some(true));
+        assert_eq!(coop_host_config(&pack).unwrap().token, coop);
+        stop_coop(&pack).unwrap();
+        assert_eq!(
+            refresh_shares(&restarted, async || panic!("unexpected router request")).await,
+            None
+        );
+    }
 
     #[test]
     fn share_codes_round_trip() {

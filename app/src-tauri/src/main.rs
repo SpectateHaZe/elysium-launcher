@@ -166,7 +166,7 @@ fn main() {
                 let instances = state.instances.clone();
                 let hub = Arc::clone(&state.coop_hub);
                 tauri::async_runtime::spawn(async move {
-                    if let Err(e) = commands::ensure_sync_server(instances, hub).await {
+                    if let Err(e) = commands::ensure_sync_server(instances, hub, true).await {
                         tracing::warn!("couldn't start pack sharing: {e}");
                     }
                 });
