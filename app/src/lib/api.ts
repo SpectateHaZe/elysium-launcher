@@ -506,6 +506,14 @@ export interface SystemInfo {
 }
 
 export interface ServerSettings {
+  rules: {
+    simulation_distance: number;
+    spawn_protection: number;
+    idle_timeout: number;
+    allow_flight: boolean;
+    command_blocks: boolean;
+    force_gamemode: boolean;
+  };
   port: number;
   memory: number;
   players: number;
@@ -527,6 +535,9 @@ export interface ServerPlan {
 }
 
 export interface ServerStatus {
+  run: string;
+  lines: number;
+  can_force: boolean;
   id: string;
   phase: "" | "preparing" | "starting" | "ready" | "stopping" | "stopped";
   stage: string;
@@ -541,8 +552,17 @@ export const api = {
   serverSettings: (id: string) => invoke<[ServerSettings, boolean]>("server_settings", { id }),
   serverPlan: (id: string) => invoke<[string, ServerPlan]>("server_plan", { id }),
   serverStart: (token: string, settings: ServerSettings) => invoke<void>("server_start", { token, settings }),
-  serverStatus: () => invoke<ServerStatus>("server_status"),
-  serverInput: (line: string) => invoke<void>("server_input", { line }),
+  serverStatus: async (previous?: ServerStatus | null) => {
+    const next = await invoke<ServerStatus>("server_status", {
+      run: previous?.run ?? null, after: previous?.lines ?? null,
+    });
+    if (previous && previous.run === next.run && next.lines - next.log.length === previous.lines) {
+      next.log = next.log.length ? previous.log.concat(next.log).slice(-1000) : previous.log;
+    }
+    return next;
+  },
+  serverInput: (run: string, line: string) => invoke<void>("server_input", { run, line }),
+  serverForceQuit: (run: string) => invoke<void>("server_force_quit", { run }),
   serverFolder: (id: string) => invoke<void>("server_folder", { id }),
   bootstrap: () => invoke<Bootstrap>("bootstrap"),
   instances: () => invoke<Instance[]>("instances"),

@@ -14,13 +14,19 @@ use std::{
 use tauri::{AppHandle, Emitter, State};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader},
-    sync::mpsc,
+    sync::{mpsc, oneshot},
 };
+
+const LOG_LIMIT: usize = 1000;
+type ForceReply = oneshot::Sender<Result<(), String>>;
 
 #[derive(Default)]
 pub struct Host {
     previews: VecDeque<(String, Instance, Plan)>,
     view: Status,
+    log: VecDeque<String>,
+    force: Option<mpsc::Sender<ForceReply>>,
+    stop_requested: bool,
     input: Option<mpsc::Sender<String>>,
     progress: Arc<Progress>,
 }
@@ -33,19 +39,56 @@ pub struct Status {
     port: u16,
     network: bool,
     lan: Option<String>,
-    log: VecDeque<String>,
+    run: String,
+    lines: u64,
     error: Option<String>,
 }
 
+#[derive(serde::Serialize)]
+pub struct Snapshot {
+    #[serde(flatten)]
+    status: Status,
+    can_force: bool,
+    log: Vec<String>,
+}
+
 impl Host {
+    fn snapshot(&self, run: Option<&str>, after: Option<u64>) -> Snapshot {
+        let mut status = self.view.clone();
+        status.stage = self.progress.stage();
+        let first = status.lines - self.log.len() as u64;
+        let skip = after
+            .filter(|n| run == Some(status.run.as_str()) && (first..=status.lines).contains(n))
+            .map_or(0, |n| (n - first) as usize);
+        Snapshot {
+            status,
+            can_force: self.force.is_some(),
+            log: self.log.iter().skip(skip).cloned().collect(),
+        }
+    }
+
+    fn request_force(&self, run: &str) -> Result<oneshot::Receiver<Result<(), String>>, String> {
+        if run != self.view.run {
+            return Err("The server session changed. Reopen the console.".into());
+        }
+        let (reply, result) = oneshot::channel();
+        self.force
+            .as_ref()
+            .ok_or("No running server process.")?
+            .try_send(reply)
+            .map_err(|_| "Server is already exiting.")?;
+        Ok(result)
+    }
+
     pub fn active(&self) -> Option<&str> {
         self.input.as_ref().map(|_| self.view.id.as_str())
     }
     fn line(&mut self, line: String) {
-        if self.view.log.len() >= 300 {
-            self.view.log.pop_front();
+        if self.log.len() >= LOG_LIMIT {
+            self.log.pop_front();
         }
-        self.view.log.push_back(line.chars().take(2048).collect());
+        self.view.lines += 1;
+        self.log.push_back(line.chars().take(2048).collect());
     }
 }
 
@@ -59,11 +102,18 @@ fn err(e: impl std::fmt::Display) -> String {
 }
 
 #[tauri::command]
-pub fn server_status(state: State<'_, AppState>) -> Status {
-    let host = state.host();
-    let mut view = host.view.clone();
-    view.stage = host.progress.stage();
-    view
+pub fn server_status(
+    state: State<'_, AppState>,
+    run: Option<String>,
+    after: Option<u64>,
+) -> Snapshot {
+    state.host().snapshot(run.as_deref(), after)
+}
+
+#[tauri::command]
+pub async fn server_force_quit(state: State<'_, AppState>, run: String) -> Result<(), String> {
+    let result = state.host().request_force(&run)?;
+    result.await.map_err(|_| "Server already exited.")?
 }
 
 #[tauri::command]
@@ -98,8 +148,11 @@ pub async fn server_plan(state: State<'_, AppState>, id: String) -> Result<(Stri
 }
 
 #[tauri::command]
-pub fn server_input(state: State<'_, AppState>, line: String) -> Result<(), String> {
+pub fn server_input(state: State<'_, AppState>, run: String, line: String) -> Result<(), String> {
     let mut h = state.host();
+    if h.view.run != run || h.view.phase == "stopping" {
+        return Err("Server stopped or shutting down.".into());
+    }
     let line = line.trim().trim_start_matches('/');
     if line.is_empty() || line.len() > 2048 || line.chars().any(char::is_control) {
         return Err("Enter one server command.".into());
@@ -111,6 +164,7 @@ pub fn server_input(state: State<'_, AppState>, line: String) -> Result<(), Stri
         } else {
             tx.try_send("stop".into()).map_err(err)?;
         }
+        h.stop_requested = true;
         h.view.phase = "stopping".into();
     } else if h.view.phase == "ready" {
         tx.try_send(line.to_owned()).map_err(err)?;
@@ -150,7 +204,10 @@ pub fn server_start(
     }
     settings.check_port().map_err(err)?;
     plan.selected(&settings).map_err(err)?;
+    h.log.clear();
+    h.stop_requested = false;
     h.view = Status {
+        run: uuid::Uuid::new_v4().to_string(),
         id: i.id.clone(),
         phase: "preparing".into(),
         port: settings.port,
@@ -174,6 +231,7 @@ pub fn server_start(
         let mut h = state.host();
         let cancelled = h.progress.is_cancelled();
         h.input = None;
+        h.force = None;
         h.view.phase = "stopped".into();
         if !cancelled {
             h.view.error = result.err();
@@ -190,7 +248,7 @@ async fn run(
     plan: Plan,
     s: Settings,
     p: Arc<Progress>,
-    mut rx: mpsc::Receiver<String>,
+    rx: mpsc::Receiver<String>,
 ) -> Result<(), String> {
     let dir = server::directory(&state.paths, &i);
     let java = state
@@ -213,6 +271,7 @@ async fn run(
     .await
     .map_err(err)?
     .map_err(err)?;
+    let (kill, force) = mpsc::channel(1);
     {
         let mut h = state.host();
         if p.is_cancelled() {
@@ -220,47 +279,56 @@ async fn run(
         }
         h.line(format!("Prepared {count} mods. Starting Minecraft..."));
         h.view.phase = "starting".into();
+        h.force = Some(kill);
     }
-    let mut child = cmd
+    let child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(err)?;
-    let mut input = child.stdin.take().unwrap();
-    let (tx, mut logs) = mpsc::channel(128);
-    tokio::spawn(read_lines(child.stdout.take().unwrap(), tx.clone()));
-    tokio::spawn(read_lines(child.stderr.take().unwrap(), tx));
     let mut ready = false;
-    let mut stopping = false;
     let mut client_error = false;
-    loop {
-        tokio::select! {
-            line=logs.recv()=> {
-                let Some(line)=line else{break};
-                let mut h=state.host();
-                if line.contains("Done (") && line.contains("For help") && !stopping && !ready {
-                    ready=true;
-                    h.view.phase="ready".into();
-                    let _=app.emit("server-ready",h.view.port);
-                }
-                // RuntimeDistCleaner also logs optional client mixin targets during a healthy startup.
-                if line.contains("Caused by:") && (line.contains("invalid dist DEDICATED_SERVER")
-                    || line.contains("environment type SERVER") || line.contains("NoClassDefFoundError: net/minecraft/client/")) {
-                    client_error=true;
-                }
-                h.line(line);
-            },
-            Some(line)=rx.recv()=>{
-                stopping|=line=="stop";
-                if let Err(e)=input.write_all(format!("{line}\n").as_bytes()).await {
-                    state.host().line(format!("Couldn't send command: {e}"));
-                }
+    let mut crashed = false;
+    let (status, forced) = supervise(child, rx, force, |line| {
+        let mut h = state.host();
+        if h.view.phase == "starting" && line.contains("Done (") && line.contains("For help") {
+            ready = true;
+            h.view.phase = "ready".into();
+            let _ = app.emit("server-ready", h.view.port);
+        }
+        if let Some(message) = server_thread_message(&line) {
+            if message.starts_with("This crash report has been saved to:")
+                || message.starts_with("Encountered an unexpected exception")
+            {
+                crashed = true;
+                h.view.error =
+                    Some("Minecraft crashed. Check crash-reports in the server folder.".into());
+                h.view.phase = "stopping".into();
+            } else if message == "Stopping server" {
+                h.view.phase = "stopping".into();
             }
         }
+        // RuntimeDistCleaner also logs optional client mixin targets during a healthy startup.
+        if line.contains("Caused by:")
+            && (line.contains("invalid dist DEDICATED_SERVER")
+                || line.contains("environment type SERVER")
+                || line.contains("NoClassDefFoundError: net/minecraft/client/"))
+        {
+            client_error = true;
+        }
+        h.line(line);
+    })
+    .await?;
+    if forced {
+        state
+            .host()
+            .line("Server forced to quit. Recent changes may not have been saved.".into());
     }
-    let status = child.wait().await.map_err(err)?;
-    if stopping || (ready && status.success()) {
+    if crashed {
+        return Err("Minecraft crashed. Check crash-reports in the server folder.".into());
+    }
+    if forced || state.host().stop_requested || (ready && status.success()) {
         return Ok(());
     }
     if client_error {
@@ -269,6 +337,57 @@ async fn run(
     Err(format!(
         "Minecraft exited ({status}). Check the console or logs/latest.log in the server folder."
     ))
+}
+
+// Match the beginning of Minecraft's message, never text quoted in chat.
+fn server_thread_message(line: &str) -> Option<&str> {
+    let (prefix, message) = line.split_once("]: ")?;
+    let (_, thread) = prefix.split_once("] [")?;
+    thread.starts_with("Server thread/").then_some(message)
+}
+
+// Keep process control independent from Minecraft's stdin and log pipes. A frozen
+// JVM may stop reading commands or close both output streams before it exits.
+async fn supervise(
+    mut child: tokio::process::Child,
+    mut rx: mpsc::Receiver<String>,
+    mut force: mpsc::Receiver<ForceReply>,
+    mut line: impl FnMut(String),
+) -> Result<(std::process::ExitStatus, bool), String> {
+    let mut input = child.stdin.take().unwrap();
+    let (tx, mut logs) = mpsc::channel(128);
+    tokio::spawn(read_lines(child.stdout.take().unwrap(), tx.clone()));
+    tokio::spawn(read_lines(child.stderr.take().unwrap(), tx.clone()));
+    let writer = tokio::spawn(async move {
+        while let Some(command) = rx.recv().await {
+            if let Err(e) = input.write_all(format!("{command}\n").as_bytes()).await {
+                let _ = tx.send(format!("Couldn't send command: {e}")).await;
+                break;
+            }
+        }
+    });
+    let mut forced = false;
+    let status = loop {
+        tokio::select! {
+            biased;
+            result = child.wait() => break result,
+            Some(reply) = force.recv(), if !forced => {
+                let result = child.start_kill().map_err(|e| format!("Couldn't force quit the server: {e}"));
+                forced = result.is_ok();
+                let _ = reply.send(result);
+            }
+            Some(text) = logs.recv() => line(text),
+        }
+    };
+    writer.abort();
+    // Drain the last crash lines, but don't wait forever on an inherited pipe.
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(500), async {
+        while let Some(text) = logs.recv().await {
+            line(text);
+        }
+    })
+    .await;
+    Ok((status.map_err(err)?, forced))
 }
 
 async fn read_lines(stream: impl AsyncRead + Unpin, tx: mpsc::Sender<String>) {
@@ -281,5 +400,85 @@ async fn read_lines(stream: impl AsyncRead + Unpin, tx: mpsc::Sender<String>) {
         {
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn shutdown_messages_are_distinct_from_chat() {
+        let crash = "[27Dec2026 19:09:12.221] [Server thread/ERROR] [net.minecraft.server.MinecraftServer/]: Encountered an unexpected exception";
+        assert_eq!(
+            server_thread_message(crash),
+            Some("Encountered an unexpected exception")
+        );
+        assert_eq!(
+            server_thread_message("[19:09:13] [Server thread/INFO]: Stopping server"),
+            Some("Stopping server")
+        );
+        let chat = "[19:09:13] [Server thread/INFO]: <Steve> Encountered an unexpected exception";
+        assert_eq!(
+            server_thread_message(chat),
+            Some("<Steve> Encountered an unexpected exception")
+        );
+    }
+
+    #[test]
+    fn console_only_sends_new_lines_for_same_run() {
+        let mut h = Host::default();
+        h.view.run = "new".into();
+        for n in 0..=LOG_LIMIT {
+            h.line(n.to_string());
+        }
+        assert_eq!(h.snapshot(None, None).log.len(), LOG_LIMIT);
+        assert_eq!(h.snapshot(Some("old"), Some(1000)).log.len(), LOG_LIMIT);
+        assert_eq!(h.snapshot(Some("new"), Some(1000)).log, ["1000"]);
+        assert!(h.snapshot(Some("new"), Some(1001)).log.is_empty());
+    }
+
+    // Reuse the test executable as an isolated server that never reads stdin.
+    #[test]
+    fn stalled_process() {
+        if std::env::var_os("ELYSIUM_STALL_TEST").is_some() {
+            std::thread::sleep(Duration::from_secs(20));
+        }
+    }
+
+    #[tokio::test]
+    async fn force_quit_only_targets_active_child_even_if_stopping() {
+        let mut h = Host::default();
+        h.view.run = "current".into();
+        h.view.phase = "stopping".into();
+        assert!(h.request_force("current").is_err());
+        let (force, requests) = mpsc::channel(1);
+        h.force = Some(force);
+        assert!(h.request_force("previous").is_err());
+        let mut cmd = tokio::process::Command::new(std::env::current_exe().unwrap());
+        #[cfg(windows)]
+        cmd.creation_flags(0x08000000);
+        let child = cmd
+            .args(["--exact", "server::tests::stalled_process"])
+            .env("ELYSIUM_STALL_TEST", "1")
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (tx, rx) = mpsc::channel(1);
+        tx.send("x".repeat(256 * 1024)).await.unwrap();
+        let task = tokio::spawn(supervise(child, rx, requests, |_| {}));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let reply = h.request_force("current").unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            reply.await.unwrap().unwrap();
+            let (exit, forced) = task.await.unwrap().unwrap();
+            assert!(forced && !exit.success());
+        })
+        .await
+        .unwrap();
     }
 }

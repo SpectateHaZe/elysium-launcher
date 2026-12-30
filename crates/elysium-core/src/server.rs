@@ -25,6 +25,8 @@ pub struct Settings {
     pub memory: u32,
     pub players: u16,
     pub distance: u8,
+    #[serde(default)]
+    pub rules: Rules,
     pub difficulty: String,
     pub mode: String,
     pub seed: String,
@@ -36,6 +38,29 @@ pub struct Settings {
     pub overrides: BTreeMap<String, bool>,
 }
 
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+pub struct Rules {
+    pub simulation_distance: u8,
+    pub spawn_protection: u32,
+    pub idle_timeout: u32,
+    pub allow_flight: bool,
+    pub command_blocks: bool,
+    pub force_gamemode: bool,
+}
+
+impl Default for Rules {
+    fn default() -> Self {
+        Self {
+            simulation_distance: 8,
+            spawn_protection: 16,
+            idle_timeout: 0,
+            allow_flight: false,
+            command_blocks: false,
+            force_gamemode: false,
+        }
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -43,6 +68,7 @@ impl Default for Settings {
             memory: 4096,
             players: 8,
             distance: 8,
+            rules: Rules::default(),
             difficulty: "normal".into(),
             mode: "survival".into(),
             seed: String::new(),
@@ -67,6 +93,9 @@ impl Settings {
             || !(1024..=65536).contains(&self.memory)
             || !(1..=250).contains(&self.players)
             || !(2..=32).contains(&self.distance)
+            || !(3..=32).contains(&self.rules.simulation_distance)
+            || self.rules.spawn_protection > i32::MAX as u32
+            || self.rules.idle_timeout > i32::MAX as u32
             || !matches!(
                 self.mode.as_str(),
                 "survival" | "creative" | "adventure" | "spectator"
@@ -121,8 +150,16 @@ impl Settings {
             ("view-distance", self.distance.to_string()),
             (
                 "simulation-distance",
-                self.distance.clamp(3, 10).to_string(),
+                self.rules.simulation_distance.to_string(),
             ),
+            ("spawn-protection", self.rules.spawn_protection.to_string()),
+            ("player-idle-timeout", self.rules.idle_timeout.to_string()),
+            ("allow-flight", self.rules.allow_flight.to_string()),
+            (
+                "enable-command-block",
+                self.rules.command_blocks.to_string(),
+            ),
+            ("force-gamemode", self.rules.force_gamemode.to_string()),
             ("pvp", self.pvp.to_string()),
             ("white-list", self.whitelist.to_string()),
             ("enable-rcon", "false".into()),
@@ -176,7 +213,43 @@ pub struct Plan {
 }
 
 pub fn settings(dir: &Path) -> Result<(Settings, bool)> {
-    let settings = fsutil::read_json(&dir.join("elysium-settings.json"))?.unwrap_or_default();
+    let mut settings: Settings =
+        fsutil::read_json(&dir.join("elysium-settings.json"))?.unwrap_or_default();
+    // Older Elysium versions left these controls to the server owner. Read
+    // server.properties on every open so manual changes are reflected too.
+    let path = dir.join("server.properties");
+    if path.try_exists().at(&path)? {
+        let rules = &mut settings.rules;
+        for line in fs::read_to_string(&path).at(&path)?.lines() {
+            let Some((key, raw)) = line.trim_start().split_once(['=', ':', ' ', '\t']) else {
+                continue;
+            };
+            let value = raw
+                .trim_start()
+                .trim_start_matches(['=', ':'])
+                .trim()
+                .to_ascii_lowercase();
+            match key {
+                "simulation-distance" => {
+                    rules.simulation_distance = value.parse().unwrap_or(rules.simulation_distance)
+                }
+                "spawn-protection" => {
+                    rules.spawn_protection = value.parse().unwrap_or(rules.spawn_protection)
+                }
+                "player-idle-timeout" => {
+                    rules.idle_timeout = value.parse().unwrap_or(rules.idle_timeout)
+                }
+                "allow-flight" => rules.allow_flight = value.parse().unwrap_or(rules.allow_flight),
+                "enable-command-block" => {
+                    rules.command_blocks = value.parse().unwrap_or(rules.command_blocks)
+                }
+                "force-gamemode" => {
+                    rules.force_gamemode = value.parse().unwrap_or(rules.force_gamemode)
+                }
+                _ => {}
+            }
+        }
+    }
     Ok((settings, dir.join("world/level.dat").exists()))
 }
 
@@ -680,6 +753,45 @@ mod tests {
     }
 
     #[test]
+    fn migrate_and_round_trip_server_rules() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let mut old = serde_json::to_value(Settings::default()).unwrap();
+        old.as_object_mut().unwrap().remove("rules");
+        fsutil::write_json_atomic(&dir.join("elysium-settings.json"), &old).unwrap();
+        let path = dir.join("server.properties");
+        fs::write(&path, "allow-flight=true\nspawn-protection = 7\nsimulation-distance=5\nplayer-idle-timeout: 20\ncustom=yes\n").unwrap();
+        let (mut s, _) = settings(dir).unwrap();
+        assert!(s.rules.allow_flight);
+        assert_eq!(s.rules.spawn_protection, 7);
+        assert_eq!(s.rules.idle_timeout, 20);
+        assert_eq!(s.rules.simulation_distance, 5);
+        s.eula = true;
+        s.rules.simulation_distance = 2;
+        assert!(s.validate().is_err());
+        s.rules.simulation_distance = 6;
+        s.rules.force_gamemode = true;
+        s.rules.command_blocks = true;
+        s.write(dir).unwrap();
+        let properties = fs::read_to_string(&path).unwrap();
+        for item in [
+            "spawn-protection=7",
+            "allow-flight=true",
+            "enable-command-block=true",
+            "force-gamemode=true",
+            "simulation-distance=6",
+            "view-distance=8",
+            "custom=yes",
+            "player-idle-timeout=20",
+        ] {
+            assert_eq!(properties.lines().filter(|s| *s == item).count(), 1);
+        }
+        assert_eq!(settings(dir).unwrap().0.rules, s.rules);
+        fs::write(&path, "allow-flight=false\n").unwrap();
+        assert!(!settings(dir).unwrap().0.rules.allow_flight);
+    }
+
+    #[test]
     fn only_managed_files_change() {
         let temp = tempfile::tempdir().unwrap();
         let i = InstanceManager::new(temp.path())
@@ -755,6 +867,7 @@ mod tests {
             "online-mode=false\nspawn-protection=7\n",
         )
         .unwrap();
+        s.rules = settings(&dir).unwrap().0.rules;
         s.write(&dir).unwrap();
         let prop = fs::read_to_string(dir.join("server.properties")).unwrap();
         assert!(

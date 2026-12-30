@@ -1,4 +1,6 @@
 <script lang="ts">
+  import ServerConsole from "./ServerConsole.svelte";
+  import ConfirmDialog from "./ConfirmDialog.svelte";
   import { onMount, tick } from "svelte";
   import { app } from "../lib/store.svelte";
   import { api, errorText, LOADER_NAMES, type ServerSettings, type ServerPlan, type ServerStatus } from "../lib/api";
@@ -7,15 +9,25 @@
 
   let { initial }: { initial: string } = $props();
   let id = $state("");
-  let status = $state<ServerStatus | null>(null);
+  let status = $state.raw<ServerStatus | null>(null);
   let settings = $state<ServerSettings | null>(null);
   let plan = $state<ServerPlan | null>(null);
   let world = $state(false);
-  let tab = $state<"Settings" | "Server mods" | "Console">("Settings");
+  const sections = ["Settings", "Gameplay", "Server mods"] as const;
+  let tab = $state<"Settings" | "Gameplay" | "Server mods" | "Console">("Settings");
   let error = $state("");
   let query = $state("");
-  let command = $state("");
-  let log = $state<HTMLPreElement>();
+  let confirmRun = $state("");
+  let forcing = $state(false);
+  let setup = $state<HTMLFormElement>();
+  const inConsole = $derived(tab === "Console");
+  const phase = $derived(status?.phase);
+  const phaseText = $derived(
+    phase === "preparing" ? status?.stage || "Preparing server…" :
+    phase === "ready" ? "Online" :
+    phase === "stopping" ? (status?.error ? "Crashed" : "Stopping…") :
+    phase === "starting" ? "Starting Minecraft…" : "Stopped"
+  );
   let starting = $state(false);
   let token = "";
   let sequence = 0;
@@ -54,9 +66,9 @@
     const currentPoll = ++pollSeq;
     clearTimeout(timer);
     try {
-      const current = await api.serverStatus();
+      const current = await api.serverStatus(status);
       if (disposed || currentPoll !== pollSeq) return;
-      const tail = !log || log.scrollHeight - log.scrollTop - log.clientHeight < 40;
+      if (current.run !== confirmRun || !current.can_force) confirmRun = "";
       status = current;
       if (live) {
         id = current.id;
@@ -66,8 +78,6 @@
         if (current.id === initial && current.error) { id = initial; tab = "Console"; }
         else void load(initial);
       }
-      await tick();
-      if (log && tail) log.scrollTop = log.scrollHeight;
     } catch (e) {
       fail(e);
       if (!disposed && currentPoll === pollSeq) timer = setTimeout(() => poll(first), 2000);
@@ -76,15 +86,34 @@
 
   onMount(() => {
     void poll(true);
-    return () => { disposed = true; clearTimeout(timer); };
+    function escape(e: KeyboardEvent) {
+      if (e.key === "Escape" && confirmRun) {
+        e.preventDefault();
+        confirmRun = "";
+      }
+    }
+    document.addEventListener("keydown", escape, true);
+    return () => {
+      disposed = true;
+      clearTimeout(timer);
+      document.removeEventListener("keydown", escape, true);
+    };
   });
 
   async function launch() {
     if (!plan || !settings || !settings.eula || starting || updater.installing) return;
+    const invalid = setup?.querySelector<HTMLInputElement>("input:invalid");
+    if (invalid) {
+      tab = invalid.closest("[data-gameplay]") ? "Gameplay" : "Settings";
+      await tick();
+      invalid.reportValidity();
+      return;
+    }
     starting = true;
     error = "";
     try {
       await api.serverStart(token, settings);
+      status = null;
       tab = "Console";
       await poll();
     } catch (e) {
@@ -95,12 +124,31 @@
   }
 
   async function send(line: string) {
+    if (!status) return false;
     try {
       error = "";
-      await api.serverInput(line);
-      command = "";
-      if (line.trim() === "stop") await poll();
+      await api.serverInput(status.run, line);
+      if (line.trim().replace(/^\/+/, "") === "stop") await poll();
+      return true;
+    } catch (e) {
+      fail(e);
+      return false;
+    }
+  }
+
+  async function forceQuit() {
+    const run = confirmRun;
+    confirmRun = "";
+    if (!run || run !== status?.run || !status.can_force || forcing) return;
+    forcing = true;
+    error = "";
+    try {
+      await api.serverForceQuit(run);
     } catch (e) { fail(e); }
+    finally {
+      await poll();
+      forcing = false;
+    }
   }
 
   function toggle(m: ServerPlan["mods"][number], checked: boolean) {
@@ -112,54 +160,61 @@
 </script>
 
 <div class="scrim" role="presentation" onclick={close}></div>
-<div class="dialog" role="dialog" aria-modal="true" aria-labelledby="server-title" use:trapFocus>
+<div class="dialog" class:console={inConsole} role="dialog" aria-modal="true" aria-labelledby="server-title" use:trapFocus inert={!!confirmRun}>
   <header>
-    <div>
-      <h2 class="title-l" id="server-title">{tab === "Console" ? "Server console" : "Launch server"}</h2>
+    <div class="identity">
+      <h2 class="title-l" id="server-title">{inConsole ? instance?.name || "Server console" : "Launch server"}</h2>
       <p class="body-s muted">{#if instance}{LOADER_NAMES[instance.loader]} {instance.loader_version ?? ""} · Minecraft {instance.game_version}{/if}</p>
     </div>
+    {#if inConsole && status}
+      <span class="phase" class:online={phase === "ready"} class:busy={live && phase !== "ready"} role="status">{phaseText}</span>
+      {#if phase === "ready"}
+        <button class="btn tonal state address" title={"Copy address · Join on this PC at 127.0.0.1:" + status.port} onclick={() => navigator.clipboard.writeText(address).then(() => app.toast("Server address copied")).catch(fail)}>
+          <span class="icon">content_copy</span>{status.lan ? "LAN" : "Local"} · {address}
+        </button>
+      {/if}
+    {:else if !inConsole}
+      <select aria-label="Modpack" class="select pack" disabled={live || starting || !status} value={id} onchange={e => load(e.currentTarget.value)}>
+        {#each app.instances.filter(i => i.loader !== "horizon") as i (i.id)}
+          <option value={i.id}>{i.name}</option>
+        {/each}
+      </select>
+    {/if}
     <button class="icon-btn state" aria-label="Close" onclick={close}><span class="icon">close</span></button>
   </header>
-  <select aria-label="Modpack" class="select pack" disabled={live || starting} value={id} onchange={e => load(e.currentTarget.value)}>
-    {#each app.instances.filter(i => i.loader !== "horizon") as i (i.id)}
-      <option value={i.id}>{i.name}</option>
-    {/each}
-  </select>
-
-  {#if tab === "Console"}
+  {#if inConsole}
     {#if status}
-      <div class="line">
-        <strong role="status">{status.phase === "preparing" ? status.stage || "Preparing server..." : status.phase === "ready" ? "Online" : status.phase === "stopping" ? "Stopping..." : live ? "Starting Minecraft..." : "Server stopped"}</strong>
-        {#if status.phase === "ready"}
-          <button class="btn tonal state" title={status.lan ? "Copy network address" : "Copy local address"} onclick={() => navigator.clipboard.writeText(address).then(() => app.toast("Server address copied")).catch(fail)}>
-            <span class="icon">content_copy</span>{address}
-          </button>
-        {/if}
-      </div>
-      {#if status.phase === "ready"}
-        <p class="body-s muted">Join from Multiplayer at 127.0.0.1:{status.port}. {status.lan ? "Share the address above with friends on your network." : status.network ? "Network connections are enabled." : "Only this PC can connect."}</p>
-      {/if}
-      <pre bind:this={log} role="log" aria-label="Server log">{status.log.join("\n") || "First setup can take several minutes."}</pre>
-      {#if status.phase === "ready"}
-        <form class="line" onsubmit={e => { e.preventDefault(); void send(command); }}>
-          <input aria-label="Server command" placeholder="Enter a command, e.g. whitelist add Player" bind:value={command} maxlength="2048" />
-          <button class="btn tonal state" disabled={!command.trim()}>Send</button>
-        </form>
-      {/if}
+      {#key status.run}
+        <ServerConsole {status} {send} {fail} />
+      {/key}
       {#if status.error}<p class="error" role="alert">{status.error}</p>{/if}
     {/if}
   {:else if settings}
     <div class="segmented" role="group" aria-label="Server setup">
-      <button class="state" aria-pressed={tab === "Settings"} onclick={() => tab = "Settings"}>Settings</button>
-      <button class="state" aria-pressed={tab === "Server mods"} onclick={() => { if (document.querySelector<HTMLFormElement>("#configure-server")?.reportValidity()) tab = "Server mods"; }}>Server mods{plan ? " · " + count : ""}</button>
+      {#each sections as section}
+        <button class="state" aria-pressed={tab === section} onclick={() => tab = section}>
+          {section}{section === "Server mods" && plan ? " · " + count : ""}
+        </button>
+      {/each}
     </div>
-    <form id="configure-server" onsubmit={e => {e.preventDefault(); void launch();}}>
+    <form id="configure-server" bind:this={setup} novalidate onsubmit={e => {e.preventDefault(); void launch();}}>
       <div class="grid" hidden={tab !== "Settings"}>
         <label class="wide">Server message<input bind:value={settings.motd} maxlength="128" /></label>
+        <label>Max players<input type="number" bind:value={settings.players} required min="1" max="250" /></label>
+        <label class="wide">Connections<select class="select" bind:value={settings.network}>
+          <option value={false}>This PC only</option><option value={true}>Allow network connections</option>
+        </select></label>
         <label>Port<input type="number" bind:value={settings.port} required min="1" max="65535" /></label>
+        <div class="checks">
+          <label><input type="checkbox" bind:checked={settings.whitelist} />Only allow whitelisted players</label>
+        </div>
+        <h3 class="title-m">Performance</h3>
         <label>Memory (MB)<input type="number" bind:value={settings.memory} required min="1024" max="65536" /></label>
-        <label>Players<input type="number" bind:value={settings.players} required min="1" max="250" /></label>
         <label>View distance<input type="number" bind:value={settings.distance} required min="2" max="32" /></label>
+        <label>Simulation distance<input type="number" bind:value={settings.rules.simulation_distance} required min="3" max="32" /></label>
+        <p class="body-s muted">Distances are in chunks. Lower simulation distance to keep fewer mobs and machines active.</p>
+      </div>
+      <div class="grid" data-gameplay hidden={tab !== "Gameplay"}>
         <label>Game mode<select class="select" bind:value={settings.mode}>
           <option value="survival">Survival</option><option value="creative">Creative</option>
           <option value="adventure">Adventure</option><option value="spectator">Spectator</option>
@@ -169,13 +224,17 @@
           <option value="normal">Normal</option><option value="hard">Hard</option>
         </select></label>
         <label>World seed<input bind:value={settings.seed} placeholder={world ? "Existing world" : "Random"} disabled={world} maxlength="128" /></label>
-        <label class="wide">Connections<select class="select" bind:value={settings.network}>
-          <option value={false}>This PC only</option><option value={true}>Allow network connections</option>
-        </select></label>
+        <label>Spawn protection (blocks)<input type="number" bind:value={settings.rules.spawn_protection} required min="0" max="2147483647" /></label>
+        <label>Idle timeout (minutes)<input type="number" bind:value={settings.rules.idle_timeout} required min="0" max="2147483647" /></label>
+        <p class="body-s muted">Set either value to 0 to turn it off.</p>
+        <h3 class="title-m">Server rules</h3>
         <div class="checks">
-          <label><input type="checkbox" bind:checked={settings.pvp} />PvP</label>
-          <label><input type="checkbox" bind:checked={settings.whitelist} />Whitelist</label>
+          <label><input type="checkbox" bind:checked={settings.pvp} />Player combat (PvP)</label>
+          <label><input type="checkbox" bind:checked={settings.rules.allow_flight} />Allow flight</label>
+          <label><input type="checkbox" bind:checked={settings.rules.command_blocks} />Enable command blocks</label>
+          <label><input type="checkbox" bind:checked={settings.rules.force_gamemode} />Force game mode on join</label>
         </div>
+        <p class="body-s muted">Allow flight stops Minecraft from kicking players who fly with mods or vehicles. It doesn’t grant flight.</p>
       </div>
       {#if tab === "Server mods"}
         <div class="line">
@@ -210,10 +269,15 @@
   <footer>
     <button class="btn text state" disabled={!id} onclick={() => api.serverFolder(id).catch(fail)}><span class="icon">folder_open</span>Server folder</button>
     {#if live}
-      <button class="btn danger tonal state" disabled={status?.phase === "stopping"} onclick={() => send("stop")}>{status?.phase === "preparing" ? "Cancel setup" : "Stop server"}</button>
-    {:else if tab === "Console"}
+      {#if status?.can_force}
+        <button class="btn danger text state" disabled={forcing} onclick={() => confirmRun = status?.run ?? ""}>Force quit</button>
+      {/if}
+      <button class="btn tonal state" disabled={forcing || phase === "stopping"} onclick={() => send("stop")}>
+        <span class="icon filled">stop</span>{phase === "preparing" ? "Cancel setup" : phase === "stopping" ? "Stopping…" : "Stop server"}
+      </button>
+    {:else if inConsole && status}
       <button class="btn tonal state" onclick={() => load(id)}>Back to setup</button>
-    {:else}
+    {:else if !inConsole}
       {#if error}<button class="btn text state" onclick={() => load(id)}>Rescan</button>{/if}
       <button class="btn filled state" type="submit" form="configure-server" disabled={!plan || !settings?.eula || starting || updater.installing}>
         <span class="icon filled">play_arrow</span>Launch server
@@ -222,16 +286,44 @@
   </footer>
 </div>
 
+{#if confirmRun}
+  <div class="confirmation">
+    <ConfirmDialog
+      title="Force quit server?"
+      body="Everyone will disconnect immediately. Minecraft may lose unsaved progress or corrupt the world. Use Stop server if it still responds."
+      confirm="Force quit"
+      danger
+      onconfirm={forceQuit}
+      oncancel={() => confirmRun = ""}
+    />
+  </div>
+{/if}
+
 <style>
   .scrim { position: fixed; inset: 0; background: rgb(0 0 0 / 0.36); z-index: 40; }
   .dialog {
     position: fixed; inset: 50% auto auto 50%; transform: translate(-50%, -50%);
-    width: min(640px, calc(100vw - 48px)); max-height: calc(100vh - 36px);
+    width: min(724px, 96%); max-height: 96%;
     overflow-y: auto; z-index: 41; padding: 22px 26px; color: var(--label);
     background: var(--card); box-shadow: var(--shadow-float); border-radius: 26px;
     display: flex; flex-direction: column; gap: 14px;
   }
-  .dialog > * { flex-shrink: 0; }
+  .confirmation { position: fixed; inset: 0; z-index: 42; }
+  .dialog.console { width: min(1080px, 96%); height: min(820px, 94%); padding: 20px 24px; }
+  .dialog > :is(header, footer, .agreement, .summary, .segmented) { flex-shrink: 0; }
+  .identity { flex: 1; min-width: 0; }
+  .identity h2, .identity p { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .address { height: 34px; font-size: 13px; padding: 0 14px; font-variant-numeric: tabular-nums; }
+  .phase { display: flex; gap: 8px; align-items: center; font-size: 13px; font-weight: 600; max-width: 45%; overflow-wrap: anywhere; margin-right: 8px; }
+  .phase::before { content: ""; width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--label-2); }
+  .phase.online::before { background: var(--success); }
+  .phase.busy::before { background: #e89728; }
+  #configure-server { min-height: 0; overflow-y: auto; margin: -4px; padding: 4px; }
+  .grid h3, .grid p, .checks { grid-column: 1 / -1; }
+  .grid h3 { padding-top: 14px; border-top: 1px solid var(--separator); }
+  .grid p { font-weight: 400; }
+  .dialog .muted { color: color-mix(in srgb, var(--label-2) 85%, var(--label)); }
+  .dialog .danger, .error { color: light-dark(#ae251e, #ff8f88); }
   header, footer, .line, .checks, .agreement, .files label, .checks label, .agreement label {
     display: flex; align-items: center; gap: 9px;
   }
@@ -241,7 +333,7 @@
   footer button:first-child { margin-right: auto; }
   .segmented button { flex: 1; justify-content: center; }
   .select { max-width: none; width: 100%; font-weight: 500; }
-  .pack { height: 40px; font-weight: 600; }
+  .pack { width: 44%; height: 40px; font-weight: 600; }
   .grid:not([hidden]) { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 12px; }
   .grid > label { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
   .wide { grid-column: span 2; }
@@ -253,21 +345,22 @@
   }
   input[type=checkbox] { width: 17px; height: 17px; margin: 0; accent-color: var(--accent); cursor: pointer; flex: none; }
   input:disabled { opacity: .6; }
-  .checks { gap: 12px; padding-top: 21px; justify-content: flex-end; }
+  .checks { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 12px; }
+  .checks label { cursor: pointer; }
   .agreement { gap: 4px; }
   .link { padding: 0; font: inherit; color: inherit; border: 0; background: none; text-decoration: underline; cursor: pointer; }
-  .files { overflow-y: auto; height: 220px; margin-top: 8px; }
+  .files { overflow-y: auto; height: min(312px, 36vh); margin-top: 8px; }
   .files label { padding: 9px 6px; border-bottom: 1px solid var(--separator); cursor: pointer; }
   .files label:hover { background: var(--fill); }
   .files span { flex: 1; overflow-wrap: anywhere; }
   small { font-size: 12px; }
   .summary p + p { margin-top: 3px; }
-  pre {
-    margin: 0; padding: 13px; background: var(--bg); border-radius: 12px;
-    height: min(310px, 38vh); overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere;
-    font: 12px/1.55 Consolas, monospace; user-select: text;
+  .error { margin: 0; flex: none; max-height: 12vh; overflow: auto; font-size: 14px; font-weight: 550; overflow-wrap: anywhere; user-select: text; }
+  @media (max-width: 760px) {
+    .grid:not([hidden]) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    footer, header { flex-wrap: wrap; }
+    .identity { min-width: 160px; }
   }
-  .error { margin: 0; font-size: 14px; font-weight: 550; overflow-wrap: anywhere; user-select: text; }
   @media (max-height: 700px) {
     .dialog { padding: 16px 22px; gap: 9px; }
     .grid:not([hidden]) { row-gap: 7px; }

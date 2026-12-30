@@ -196,6 +196,7 @@ fn main() {
             server::server_status,
             server::server_folder,
             server::server_input,
+            server::server_force_quit,
             commands::bootstrap,
             commands::instances,
             commands::versions,
