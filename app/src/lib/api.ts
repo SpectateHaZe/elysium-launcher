@@ -534,7 +534,23 @@ export interface ServerPlan {
   offline: boolean;
 }
 
+export interface ServerEvent {
+  id: number;
+  time: string;
+  kind: "message" | "server" | "join" | "leave";
+  name: string;
+  text: string;
+}
+
 export interface ServerStatus {
+  max_players: number;
+  players: Record<string, number | null>;
+  uptime: number;
+  peak: number;
+  mods: number | null;
+  ram_mb: number | null;
+  lag_warnings: number;
+  chat: ServerEvent[];
   run: string;
   lines: number;
   can_force: boolean;
@@ -556,6 +572,9 @@ export const api = {
     const next = await invoke<ServerStatus>("server_status", {
       run: previous?.run ?? null, after: previous?.lines ?? null,
     });
+    if (previous && previous.run === next.run && next.lines >= previous.lines) {
+      next.chat = next.chat.length ? previous.chat.concat(next.chat).slice(-150) : previous.chat;
+    }
     if (previous && previous.run === next.run && next.lines - next.log.length === previous.lines) {
       next.log = next.log.length ? previous.log.concat(next.log).slice(-1000) : previous.log;
     }

@@ -1,4 +1,5 @@
 //! Own the Java child outside the dialog. Closing the dialog never stops a server.
+mod activity;
 use crate::commands::AppState;
 use elysium_core::{
     Progress,
@@ -25,6 +26,8 @@ pub struct Host {
     previews: VecDeque<(String, Instance, Plan)>,
     view: Status,
     log: VecDeque<String>,
+    activity: activity::Activity,
+    pid: Option<u32>,
     force: Option<mpsc::Sender<ForceReply>>,
     stop_requested: bool,
     input: Option<mpsc::Sender<String>>,
@@ -41,6 +44,8 @@ pub struct Status {
     lan: Option<String>,
     run: String,
     lines: u64,
+    max_players: u16,
+    mods: Option<usize>,
     error: Option<String>,
 }
 
@@ -50,6 +55,10 @@ pub struct Snapshot {
     status: Status,
     can_force: bool,
     log: Vec<String>,
+    #[serde(flatten)]
+    summary: activity::Summary,
+    ram_mb: Option<u64>,
+    chat: Vec<activity::Event>,
 }
 
 impl Host {
@@ -60,7 +69,19 @@ impl Host {
         let skip = after
             .filter(|n| run == Some(status.run.as_str()) && (first..=status.lines).contains(n))
             .map_or(0, |n| (n - first) as usize);
+        let cursor = after
+            .filter(|n| run == Some(status.run.as_str()) && *n <= status.lines)
+            .unwrap_or(0);
         Snapshot {
+            summary: self.activity.summary(),
+            ram_mb: None,
+            chat: self
+                .activity
+                .chat
+                .iter()
+                .filter(|e| e.id > cursor)
+                .cloned()
+                .collect(),
             status,
             can_force: self.force.is_some(),
             log: self.log.iter().skip(skip).cloned().collect(),
@@ -88,6 +109,11 @@ impl Host {
             self.log.pop_front();
         }
         self.view.lines += 1;
+        if self.view.phase == "ready"
+            && let Some(message) = server_thread_message(&plain_text(&line))
+        {
+            self.activity.observe(self.view.lines, message);
+        }
         self.log.push_back(line.chars().take(2048).collect());
     }
 }
@@ -107,7 +133,13 @@ pub fn server_status(
     run: Option<String>,
     after: Option<u64>,
 ) -> Snapshot {
-    state.host().snapshot(run.as_deref(), after)
+    let h = state.host();
+    let mut snapshot = h.snapshot(run.as_deref(), after);
+    let pid = h.pid;
+    drop(h);
+    // Read memory only while the console is open, outside the server lock.
+    snapshot.ram_mb = pid.and_then(elysium_core::system::process_memory_mb);
+    snapshot
 }
 
 #[tauri::command]
@@ -205,12 +237,14 @@ pub fn server_start(
     settings.check_port().map_err(err)?;
     plan.selected(&settings).map_err(err)?;
     h.log.clear();
+    h.activity = activity::Activity::default();
     h.stop_requested = false;
     h.view = Status {
         run: uuid::Uuid::new_v4().to_string(),
         id: i.id.clone(),
         phase: "preparing".into(),
         port: settings.port,
+        max_players: settings.players,
         network: settings.network,
         lan: if settings.network {
             elysium_core::sync::local_ip().map(|ip| format!("{ip}:{}", settings.port))
@@ -230,6 +264,8 @@ pub fn server_start(
         let result = run(&app, &state, i, plan, settings, p, rx).await;
         let mut h = state.host();
         let cancelled = h.progress.is_cancelled();
+        h.pid = None;
+        h.activity.finish();
         h.input = None;
         h.force = None;
         h.view.phase = "stopped".into();
@@ -277,6 +313,7 @@ async fn run(
         if p.is_cancelled() {
             return Ok(());
         }
+        h.view.mods = Some(count);
         h.line(format!("Prepared {count} mods. Starting Minecraft..."));
         h.view.phase = "starting".into();
         h.force = Some(kill);
@@ -287,6 +324,7 @@ async fn run(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(err)?;
+    state.host().pid = child.id();
     let mut ready = false;
     let mut client_error = false;
     let mut crashed = false;
@@ -294,10 +332,11 @@ async fn run(
         let mut h = state.host();
         if h.view.phase == "starting" && line.contains("Done (") && line.contains("For help") {
             ready = true;
+            h.activity.start();
             h.view.phase = "ready".into();
             let _ = app.emit("server-ready", h.view.port);
         }
-        if let Some(message) = server_thread_message(&line) {
+        if let Some(message) = server_thread_message(&plain_text(&line)) {
             if message.starts_with("This crash report has been saved to:")
                 || message.starts_with("Encountered an unexpected exception")
             {
@@ -337,6 +376,27 @@ async fn run(
     Err(format!(
         "Minecraft exited ({status}). Check the console or logs/latest.log in the server folder."
     ))
+}
+
+// Some loaders color the timestamp, thread name and level on stdout.
+// Preserve the original log for copying, strip SGR codes only for detection.
+fn plain_text(line: &str) -> std::borrow::Cow<'_, str> {
+    if !line.contains("\x1b[") {
+        return line.into();
+    }
+    let mut pieces = line.split("\x1b[");
+    let mut clean = pieces.next().unwrap_or_default().to_owned();
+    for piece in pieces {
+        if let Some((style, rest)) = piece.split_once('m')
+            && style.bytes().all(|b| b.is_ascii_digit() || b == b';')
+        {
+            clean.push_str(rest);
+        } else {
+            clean.push_str("\x1b[");
+            clean.push_str(piece);
+        }
+    }
+    clean.into()
 }
 
 // Match the beginning of Minecraft's message, never text quoted in chat.
@@ -424,6 +484,27 @@ mod tests {
             server_thread_message(chat),
             Some("<Steve> Encountered an unexpected exception")
         );
+    }
+
+    #[test]
+    fn chat_and_players_survive_log_rotation_and_reopening() {
+        let mut h = Host::default();
+        h.view.run = "one".into();
+        h.view.phase = "ready".into();
+        h.line("[30Dec2026 05:00:38.902] [Server thread/INFO] [net.minecraft.server.MinecraftServer/]: Steve joined the game".into());
+        h.line("[05:00:39] [\x1b[32mServer thread/INFO\x1b[0m]: <Steve> merhaba!\x1b[m".into());
+        h.line("[05:00:40] [worker/INFO]: Alex joined the game".into());
+        for _ in 0..LOG_LIMIT {
+            h.line("loading".into());
+        }
+        assert_eq!(h.snapshot(None, None).chat.len(), 2);
+        assert_eq!(h.snapshot(Some("one"), Some(1)).chat.len(), 1);
+        assert!(h.snapshot(Some("one"), Some(2)).chat.is_empty());
+        assert_eq!(h.snapshot(Some("old"), Some(2)).chat.len(), 2);
+        let status = serde_json::to_value(h.snapshot(None, None)).unwrap();
+        assert_eq!(status["peak"], 1);
+        assert_eq!(status["chat"][1]["text"], "merhaba!");
+        assert!(status["players"]["Steve"].is_number());
     }
 
     #[test]

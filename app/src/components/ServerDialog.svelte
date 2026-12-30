@@ -18,6 +18,7 @@
   let error = $state("");
   let query = $state("");
   let confirmRun = $state("");
+  let expanded = $state(true);
   let forcing = $state(false);
   let setup = $state<HTMLFormElement>();
   const inConsole = $derived(tab === "Console");
@@ -160,7 +161,7 @@
 </script>
 
 <div class="scrim" role="presentation" onclick={close}></div>
-<div class="dialog" class:console={inConsole} role="dialog" aria-modal="true" aria-labelledby="server-title" use:trapFocus inert={!!confirmRun}>
+<div class="dialog" class:console={inConsole} class:expanded={inConsole && expanded} role="dialog" aria-modal="true" aria-labelledby="server-title" use:trapFocus inert={!!confirmRun}>
   <header>
     <div class="identity">
       <h2 class="title-l" id="server-title">{inConsole ? instance?.name || "Server console" : "Launch server"}</h2>
@@ -173,6 +174,10 @@
           <span class="icon">content_copy</span>{status.lan ? "LAN" : "Local"} · {address}
         </button>
       {/if}
+      <button class="icon-btn state" title={expanded ? "Compact view" : "Expand console"}
+        aria-label={expanded ? "Compact view" : "Expand console"} onclick={() => expanded = !expanded}>
+        <span class="icon">{expanded ? "close_fullscreen" : "open_in_full"}</span>
+      </button>
     {:else if !inConsole}
       <select aria-label="Modpack" class="select pack" disabled={live || starting || !status} value={id} onchange={e => load(e.currentTarget.value)}>
         {#each app.instances.filter(i => i.loader !== "horizon") as i (i.id)}
@@ -310,6 +315,12 @@
   }
   .confirmation { position: fixed; inset: 0; z-index: 42; }
   .dialog.console { width: min(1080px, 96%); height: min(820px, 94%); padding: 20px 24px; }
+  .dialog.console.expanded {
+    inset: 0; transform: none; width: 100%; height: 100%; max-height: none;
+    border-radius: 0; box-shadow: none;
+  }
+  .dialog.console { container-type: inline-size; }
+  .console footer { padding-top: 0; border: 0; }
   .dialog > :is(header, footer, .agreement, .summary, .segmented) { flex-shrink: 0; }
   .identity { flex: 1; min-width: 0; }
   .identity h2, .identity p { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }

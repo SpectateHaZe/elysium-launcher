@@ -93,6 +93,18 @@ pub fn elysium_is_running(pid: u32) -> bool {
     })
 }
 
+/// Resident memory for a single process, in MiB. No command line or task scan.
+pub fn process_memory_mb(pid: u32) -> Option<u64> {
+    let mut sys = System::new().ok()?;
+    let pid = Pid::from_u32(pid);
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::nothing().without_tasks().with_memory(),
+    );
+    Some(sys.process(pid)?.memory() / (1024 * 1024))
+}
+
 /// Total physical memory in MB, or 0 if it can't be read.
 pub fn total_memory_mb() -> u64 {
     match sysinfo::System::new() {
@@ -120,5 +132,6 @@ mod tests {
     #[test]
     fn reads_memory() {
         assert!(super::total_memory_mb() > 0);
+        assert!(super::process_memory_mb(std::process::id()).unwrap() > 0);
     }
 }
